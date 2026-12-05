@@ -880,18 +880,82 @@ async function sendToTelegramGroup(chatId, text, localImagePath = null) {
 }
 
 async function sendDocumentToTelegramGroup(chatId, filePath, filename, caption = '') {
-  if (!botInstance) {
-    throw new Error('Telegram bot is not running');
+  const token = getActiveBotToken();
+  if (!token) {
+    throw new Error('Telegram bot token is not configured');
   }
   if (!filePath || !fs.existsSync(filePath)) {
     throw new Error('Export file not found on disk');
   }
+
   const fileBuffer = fs.readFileSync(filePath);
-  return botInstance.telegram.sendDocument(
-    String(chatId),
-    { source: fileBuffer, filename },
-    caption ? { caption } : undefined
+  const boundary = `----TgIssueBoundary${crypto.randomBytes(12).toString('hex')}`;
+  const parts = [];
+
+  const addField = (name, value) => {
+    parts.push(
+      Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`,
+        'utf8'
+      )
+    );
+  };
+
+  addField('chat_id', String(chatId));
+  if (caption) {
+    addField('caption', caption);
+  }
+
+  parts.push(
+    Buffer.from(
+      `--${boundary}\r\nContent-Disposition: form-data; name="document"; filename="${filename}"\r\nContent-Type: application/octet-stream\r\n\r\n`,
+      'utf8'
+    )
   );
+  parts.push(fileBuffer);
+  parts.push(Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8'));
+
+  const bodyBuffer = Buffer.concat(parts);
+
+  return new Promise((resolve, reject) => {
+    const req = https.request(
+      {
+        hostname: 'api.telegram.org',
+        port: 443,
+        path: `/bot${token}/sendDocument`,
+        method: 'POST',
+        family: 4,
+        timeout: 30000,
+        headers: {
+          'Content-Type': `multipart/form-data; boundary=${boundary}`,
+          'Content-Length': bodyBuffer.length,
+        },
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const raw = Buffer.concat(chunks).toString('utf8');
+          try {
+            const json = JSON.parse(raw);
+            if (!json.ok) {
+              return reject(new Error(json.description || `Telegram API error (${res.statusCode})`));
+            }
+            resolve(json.result);
+          } catch {
+            reject(new Error(`Invalid Telegram response (${res.statusCode}): ${raw.slice(0, 120)}`));
+          }
+        });
+      }
+    );
+
+    req.on('error', reject);
+    req.on('timeout', () => {
+      req.destroy(new Error('Timeout uploading document to Telegram'));
+    });
+    req.write(bodyBuffer);
+    req.end();
+  });
 }
 
 module.exports = {
