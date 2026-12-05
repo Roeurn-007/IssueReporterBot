@@ -88,10 +88,10 @@ test('Phase 13 Complete Daily Workflow (Tests 1-8)', async (t) => {
   });
   assert.equal(g1.status, 201);
 
-  // Allow text-only messages for Tests 2-10, then test require_image_for_issue=true in Test 11
+  // Allow text-only messages and all days for Tests 2-10, then test restrictions in Tests 11-12
   await api('/api/settings', {
     method: 'PUT',
-    body: JSON.stringify({ require_image_for_issue: 'false' }),
+    body: JSON.stringify({ require_image_for_issue: 'false', collection_days: 'everyday' }),
   });
 
   const g2 = await api('/api/telegram/groups', {
