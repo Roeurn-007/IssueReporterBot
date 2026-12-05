@@ -1,0 +1,179 @@
+const express = require('express');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const multer = require('multer');
+const { config } = require('../config/env');
+const { requireAuth } = require('../middleware/auth');
+const { getDb } = require('../db/database');
+const {
+  getBotStatus,
+  startTelegramBot,
+  ingestTelegramMessage,
+  sendToTelegramGroup,
+} = require('../services/telegramBot');
+
+const upload = multer({
+  storage: multer.diskStorage({
+    destination: (req, file, cb) => cb(null, config.paths.screenshots),
+    filename: (req, file, cb) => {
+      const ext = path.extname(file.originalname || '.png').toLowerCase();
+      cb(null, `manual_tg_${Date.now()}_${crypto.randomBytes(4).toString('hex')}${ext}`);
+    },
+  }),
+  limits: { fileSize: 10 * 1024 * 1024 },
+  fileFilter: (req, file, cb) => {
+    if (file.mimetype && file.mimetype.startsWith('image/')) {
+      cb(null, true);
+    } else {
+      cb(new Error('Only image files are allowed'));
+    }
+  },
+});
+
+const router = express.Router();
+router.use(requireAuth);
+
+router.get('/status', (req, res) => {
+  res.json({ bot: getBotStatus() });
+});
+
+router.get('/avatar', (req, res) => {
+  const status = getBotStatus();
+  if (!status.hasAvatar || !status.avatarPath || !fs.existsSync(status.avatarPath)) {
+    return res.status(404).json({ error: 'Bot avatar not available' });
+  }
+  res.sendFile(status.avatarPath);
+});
+
+router.post('/token', async (req, res) => {
+  const { token } = req.body || {};
+  const status = await startTelegramBot(typeof token === 'string' ? token : '');
+  res.json({ bot: status });
+});
+
+router.get('/groups', (req, res) => {
+  const db = getDb();
+  const groups = db.prepare('SELECT * FROM telegram_groups ORDER BY id DESC').all();
+  res.json({
+    groups: groups.map((g) => ({
+      ...g,
+      is_enabled: Boolean(g.is_enabled),
+    })),
+  });
+});
+
+router.post('/groups', (req, res) => {
+  const { chatId, title, groupType = 'supergroup' } = req.body || {};
+  if (!chatId || !title) {
+    return res.status(400).json({ error: 'chatId and title are required' });
+  }
+
+  const db = getDb();
+  const existing = db.prepare('SELECT id FROM telegram_groups WHERE chat_id = ?').get(String(chatId).trim());
+  if (existing) {
+    return res.status(409).json({ error: 'Group with this Chat ID already exists' });
+  }
+
+  const resInsert = db
+    .prepare(
+      `INSERT INTO telegram_groups (chat_id, title, group_type, is_enabled, connection_status)
+       VALUES (?, ?, ?, 1, 'authorized')`
+    )
+    .run(String(chatId).trim(), String(title).trim(), groupType);
+
+  const created = db
+    .prepare('SELECT * FROM telegram_groups WHERE id = ?')
+    .get(Number(resInsert.lastInsertRowid));
+  res.status(201).json({ group: { ...created, is_enabled: Boolean(created.is_enabled) } });
+});
+
+router.patch('/groups/:id', (req, res) => {
+  const id = Number(req.params.id);
+  const { isEnabled, title } = req.body || {};
+  const db = getDb();
+  const existing = db.prepare('SELECT * FROM telegram_groups WHERE id = ?').get(id);
+  if (!existing) {
+    return res.status(404).json({ error: 'Group not found' });
+  }
+
+  if (typeof isEnabled === 'boolean') {
+    db.prepare(`UPDATE telegram_groups SET is_enabled = ?, updated_at = datetime('now') WHERE id = ?`).run(
+      isEnabled ? 1 : 0,
+      id
+    );
+  }
+  if (title) {
+    db.prepare(`UPDATE telegram_groups SET title = ?, updated_at = datetime('now') WHERE id = ?`).run(
+      String(title).trim(),
+      id
+    );
+  }
+
+  const updated = db.prepare('SELECT * FROM telegram_groups WHERE id = ?').get(id);
+  res.json({ group: { ...updated, is_enabled: Boolean(updated.is_enabled) } });
+});
+
+router.delete('/groups/:id', (req, res) => {
+  const id = Number(req.params.id);
+  const db = getDb();
+  const existing = db.prepare('SELECT * FROM telegram_groups WHERE id = ?').get(id);
+  if (!existing) {
+    return res.status(404).json({ error: 'Group not found' });
+  }
+  db.prepare('DELETE FROM telegram_groups WHERE id = ?').run(id);
+  res.json({ deleted: true });
+});
+
+/**
+ * Manual / forwarded Telegram message ingestion endpoint (supports image upload + optional send to Telegram group).
+ */
+router.post('/ingest-manual', upload.single('image'), async (req, res) => {
+  try {
+    const payload = req.body || {};
+    if (!payload.chatId) {
+      return res.status(400).json({ error: 'chatId is required' });
+    }
+
+    const sendToGroup = payload.sendToTelegram === true || payload.sendToTelegram === 'true';
+    const localImagePath = req.file ? req.file.path : null;
+    let messageId = payload.messageId ? Number(payload.messageId) : Math.floor(Date.now() / 1000);
+    let sentToTelegram = false;
+
+    if (sendToGroup) {
+      const sent = await sendToTelegramGroup(payload.chatId, payload.text || '', localImagePath);
+      if (sent && sent.message_id) {
+        messageId = sent.message_id;
+        sentToTelegram = true;
+      }
+    }
+
+    const photos = localImagePath
+      ? [
+          {
+            localPath: localImagePath,
+            fileName: req.file.filename,
+            mimeType: req.file.mimetype,
+            fileSize: req.file.size,
+          },
+        ]
+      : payload.photos || [];
+
+    const result = await ingestTelegramMessage(
+      {
+        ...payload,
+        messageId,
+        photos,
+      },
+      {
+        skipAuthGroupCheck: Boolean(payload.isForwarded === true || payload.isForwarded === 'true'),
+        skipDownload: true,
+      }
+    );
+    res.status(201).json({ result, sentToTelegram });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+module.exports = router;

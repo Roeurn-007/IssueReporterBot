@@ -1,0 +1,214 @@
+const express = require('express');
+const fs = require('fs');
+const { requireAuth } = require('../middleware/auth');
+const { getDb } = require('../db/database');
+const { getTodayReportingDate } = require('../utils/timezone');
+const {
+  getTimezone,
+  listDailyReports,
+  getDailySummary,
+} = require('../services/dailyReportService');
+const { getIssuesForExport, generateWordReport } = require('../services/docxExporter');
+const { generateExcelReport } = require('../services/excelExporter');
+const { generatePdfReport } = require('../services/pdfExporter');
+const { emitDashboardEvent } = require('../services/eventBus');
+
+const router = express.Router();
+router.use(requireAuth);
+
+router.get('/', (req, res) => {
+  const reports = listDailyReports();
+  res.json({ reports, timezone: getTimezone() });
+});
+
+router.get('/today', (req, res) => {
+  const tz = getTimezone();
+  const today = getTodayReportingDate(tz);
+  const summary = getDailySummary(today);
+  res.json({ summary, timezone: tz });
+});
+
+router.get('/exports/:exportId/download', (req, res) => {
+  const exportId = Number(req.params.exportId);
+  const db = getDb();
+  const record = db.prepare('SELECT * FROM export_history WHERE id = ?').get(exportId);
+  if (!record) {
+    return res.status(404).json({ error: 'Export record not found' });
+  }
+  if (!fs.existsSync(record.file_path)) {
+    return res.status(404).json({ error: 'Export file not found on disk' });
+  }
+  res.download(record.file_path, record.filename);
+});
+
+router.delete('/exports/:exportId', (req, res) => {
+  const exportId = Number(req.params.exportId);
+  const db = getDb();
+  const record = db.prepare('SELECT * FROM export_history WHERE id = ?').get(exportId);
+  if (!record) {
+    return res.status(404).json({ error: 'Export record not found' });
+  }
+  if (record.file_path && fs.existsSync(record.file_path)) {
+    try {
+      fs.unlinkSync(record.file_path);
+    } catch {
+      // ignore
+    }
+  }
+  db.prepare('DELETE FROM export_history WHERE id = ?').run(exportId);
+  res.json({ deleted: true });
+});
+
+router.get('/:date', (req, res) => {
+  const dateStr = req.params.date;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+    return res.status(400).json({ error: 'Invalid date format (expected YYYY-MM-DD)' });
+  }
+
+  const summary = getDailySummary(dateStr);
+  if (!summary) {
+    return res.status(404).json({ error: 'No daily report found for this date' });
+  }
+
+  const db = getDb();
+  const issues = db
+    .prepare('SELECT * FROM issues WHERE reporting_date = ? ORDER BY id ASC')
+    .all(dateStr)
+    .map((issue) => {
+      const attachments = db
+        .prepare('SELECT * FROM issue_attachments WHERE issue_id = ? ORDER BY id ASC')
+        .all(issue.id);
+      const updates = db
+        .prepare('SELECT * FROM issue_updates WHERE issue_id = ? ORDER BY id ASC')
+        .all(issue.id);
+      return {
+        ...issue,
+        is_forwarded: Boolean(issue.is_forwarded),
+        needs_link_review: Boolean(issue.needs_link_review),
+        unverified_fields: issue.unverified_fields ? JSON.parse(issue.unverified_fields) : [],
+        attachments,
+        updates,
+      };
+    });
+
+  res.json({ summary, issues, timezone: getTimezone() });
+});
+
+router.get('/:date/export/preview', (req, res) => {
+  const dateStr = req.params.date;
+  const includePending = req.query.includePending === 'true';
+  const includeScreenshots = req.query.includeScreenshots === 'true';
+
+  const summary = getDailySummary(dateStr);
+  if (!summary) {
+    return res.status(404).json({ error: 'No daily report found for this date' });
+  }
+
+  const selectedIssues = getIssuesForExport(dateStr, { includePendingReview: includePending });
+  const db = getDb();
+  const maxVerRow = db
+    .prepare(`SELECT COALESCE(MAX(version), 0) AS max_ver FROM export_history WHERE reporting_date = ? AND format = 'docx'`)
+    .get(dateStr);
+  const nextVersion = Number(maxVerRow?.max_ver || 0) + 1;
+
+  res.json({
+    reportingDate: dateStr,
+    formattedDate: summary.formattedDate,
+    totalCollected: summary.stats.total,
+    approvedCount: summary.stats.approved,
+    pendingReviewCount: summary.stats.pendingReview,
+    selectedCount: selectedIssues.length,
+    includeScreenshots,
+    includePending,
+    nextVersion,
+    suggestedFilename: `Daily_Issue_Report_${dateStr}_v${nextVersion}.docx`,
+    issues: selectedIssues,
+  });
+});
+
+router.post('/:date/export/word', async (req, res) => {
+  try {
+    const dateStr = req.params.date;
+    const {
+      includeScreenshots = false,
+      includePendingReview = false,
+      selectedIssueIds = null,
+      exportType = null,
+    } = req.body || {};
+
+    const result = await generateWordReport(dateStr, {
+      includeScreenshots: Boolean(includeScreenshots),
+      includePendingReview: Boolean(includePendingReview),
+      selectedIssueIds: Array.isArray(selectedIssueIds) && selectedIssueIds.length > 0 ? selectedIssueIds : null,
+      exportType: exportType || (includeScreenshots ? 'with_screenshots' : 'table_only'),
+      exportedBy: req.admin.display_name || req.admin.username,
+    });
+
+    emitDashboardEvent('report_exported', {
+      reportingDate: dateStr,
+      format: 'docx',
+      version: result.exportRecord.version,
+    });
+
+    res.status(201).json({
+      exportRecord: result.exportRecord,
+      filename: result.filename,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message || 'Failed to generate Word report' });
+  }
+});
+
+router.post('/:date/export/excel', async (req, res) => {
+  try {
+    const dateStr = req.params.date;
+    const { includePendingReview = false, selectedIssueIds = null } = req.body || {};
+
+    const result = await generateExcelReport(dateStr, {
+      includePendingReview: Boolean(includePendingReview),
+      selectedIssueIds: Array.isArray(selectedIssueIds) && selectedIssueIds.length > 0 ? selectedIssueIds : null,
+      exportedBy: req.admin.display_name || req.admin.username,
+    });
+
+    emitDashboardEvent('report_exported', {
+      reportingDate: dateStr,
+      format: 'xlsx',
+      version: result.exportRecord.version,
+    });
+
+    res.status(201).json({
+      exportRecord: result.exportRecord,
+      filename: result.filename,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message || 'Failed to generate Excel report' });
+  }
+});
+
+router.post('/:date/export/pdf', async (req, res) => {
+  try {
+    const dateStr = req.params.date;
+    const { includePendingReview = true, selectedIssueIds = null } = req.body || {};
+
+    const result = await generatePdfReport(dateStr, {
+      includePendingReview: Boolean(includePendingReview),
+      selectedIssueIds: Array.isArray(selectedIssueIds) && selectedIssueIds.length > 0 ? selectedIssueIds : null,
+      exportedBy: req.admin.display_name || req.admin.username,
+    });
+
+    emitDashboardEvent('report_exported', {
+      reportingDate: dateStr,
+      format: 'pdf',
+      version: result.exportRecord.version,
+    });
+
+    res.status(201).json({
+      exportRecord: result.exportRecord,
+      filename: result.filename,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message || 'Failed to generate PDF report' });
+  }
+});
+
+module.exports = router;

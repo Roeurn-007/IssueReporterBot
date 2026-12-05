@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: telegram-daily-issue-report
+    runtime: node
+    plan: free
+    buildCommand: npm install && npm --prefix client install && npm run client:build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: APP_SECRET
+        generateValue: true
+      - key: ADMIN_USERNAME
+        value: admin
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: ADMIN_DISPLAY_NAME
+        value: xxx
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_AUTHORIZED_GROUP_ID
+        sync: false
+      - key: TELEGRAM_AUTHORIZED_GROUP_NAME
+        value: ERP Support
+      - key: DEFAULT_TIMEZONE
+        value: Asia/Phnom_Penh
+      - key: DEFAULT_EXPORT_TIME
+        value: "14:30"

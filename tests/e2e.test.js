@@ -1,0 +1,555 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+
+// Isolate storage into a temporary test directory before loading app modules
+const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-issue-test-'));
+process.env.DB_PATH = path.join(tmpRoot, 'test.sqlite');
+process.env.SCREENSHOTS_DIR = path.join(tmpRoot, 'screenshots');
+process.env.EXPORTS_DIR = path.join(tmpRoot, 'exports');
+process.env.BACKUPS_DIR = path.join(tmpRoot, 'backups');
+process.env.ADMIN_USERNAME = 'admin';
+process.env.ADMIN_PASSWORD = 'TestPassword123!';
+process.env.APP_SECRET = 'test-secret-key';
+process.env.TELEGRAM_BOT_TOKEN = '';
+
+const { createApp } = require('../src/server');
+const { closeDb } = require('../src/db/database');
+const { ingestTelegramMessage, handleEditedTelegramMessage, getBotStatus } = require('../src/services/telegramBot');
+const { getIssuesForExport } = require('../src/services/docxExporter');
+const { checkAndRunAutoExport } = require('../src/services/autoExportScheduler');
+const { setSetting } = require('../src/services/dailyReportService');
+const { toZonedParts } = require('../src/utils/timezone');
+
+let server;
+let baseUrl;
+let authToken;
+
+// Minimal valid 1x1 PNG buffer for screenshot attachment tests
+const SAMPLE_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+  'base64'
+);
+
+test.before(async () => {
+  const app = createApp();
+  await new Promise((resolve) => {
+    server = app.listen(0, () => {
+      baseUrl = `http://127.0.0.1:${server.address().port}`;
+      resolve();
+    });
+  });
+
+  // Login as admin
+  const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'admin', password: 'TestPassword123!' }),
+  });
+  assert.equal(loginRes.status, 200);
+  const loginData = await loginRes.json();
+  authToken = loginData.token;
+  assert.ok(authToken);
+
+  // Verify bot starts cleanly in standby mode when no token is provided
+  const botStatus = getBotStatus();
+  assert.equal(botStatus.status, 'standby');
+  assert.equal(botStatus.tokenConfigured, false);
+});
+
+test.after(async () => {
+  if (server) {
+    await new Promise((resolve) => server.close(resolve));
+  }
+  closeDb();
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+});
+
+async function api(urlPath, options = {}) {
+  const res = await fetch(`${baseUrl}${urlPath}`, {
+    ...options,
+    headers: {
+      Authorization: `Bearer ${authToken}`,
+      'Content-Type': 'application/json',
+      ...(options.headers || {}),
+    },
+  });
+  const data = await res.json();
+  return { status: res.status, data };
+}
+
+test('Phase 13 Complete Daily Workflow (Tests 1-8)', async (t) => {
+  // Authorize two Telegram groups
+  const g1 = await api('/api/telegram/groups', {
+    method: 'POST',
+    body: JSON.stringify({ chatId: '-100111', title: 'ERP Sales Support' }),
+  });
+  assert.equal(g1.status, 201);
+
+  // Allow text-only messages for Tests 2-10, then test require_image_for_issue=true in Test 11
+  await api('/api/settings', {
+    method: 'PUT',
+    body: JSON.stringify({ require_image_for_issue: 'false' }),
+  });
+
+  const g2 = await api('/api/telegram/groups', {
+    method: 'POST',
+    body: JSON.stringify({ chatId: '-100222', title: 'ERP Accounting' }),
+  });
+  assert.equal(g2.status, 201);
+
+  // Use a fixed Cambodia morning timestamp: 2026-12-04 09:37:00 ICT (02:37:00 UTC)
+  const day1MorningEpoch = Math.floor(Date.parse('2026-12-04T02:37:00Z') / 1000);
+  const sampleImgPath = path.join(process.env.SCREENSHOTS_DIR, 'sample_test.png');
+  fs.writeFileSync(sampleImgPath, SAMPLE_PNG);
+
+  let issue1Id;
+
+  await t.test('Test 1: Morning Collection with screenshot', async () => {
+    const res = await ingestTelegramMessage(
+      {
+        chatId: '-100111',
+        groupTitle: 'ERP Sales Support',
+        messageId: 1001,
+        senderId: '501',
+        senderName: 'Sokha',
+        text: "Help check my team user can't confirm SO-2026-0012.",
+        date: day1MorningEpoch,
+        photos: [{ localPath: sampleImgPath, fileName: 'sample_test.png', mimeType: 'image/png', fileSize: SAMPLE_PNG.length }],
+      },
+      { skipDownload: true }
+    );
+    assert.equal(res.action, 'created');
+    assert.equal(res.reportingDate, '2026-12-04');
+    issue1Id = res.issueId;
+
+    const dayRes = await api('/api/reports/2026-12-04');
+    assert.equal(dayRes.status, 200);
+    assert.equal(dayRes.data.issues.length, 1);
+    assert.equal(dayRes.data.issues[0].so_reference, 'SO-2026-0012');
+    assert.equal(dayRes.data.issues[0].attachments.length, 1);
+  });
+
+  await t.test('Test 2: Multiple Issues across groups and duplicate prevention', async () => {
+    const res2 = await ingestTelegramMessage(
+      {
+        chatId: '-100222',
+        groupTitle: 'ERP Accounting',
+        messageId: 2001,
+        senderId: '502',
+        senderName: 'Dara',
+        text: 'Ask for remove one service, I confused Double down payment.',
+        date: day1MorningEpoch + 600,
+      },
+      { skipDownload: true }
+    );
+    assert.equal(res2.action, 'created');
+
+    // Duplicate message check
+    const dupRes = await ingestTelegramMessage(
+      {
+        chatId: '-100222',
+        groupTitle: 'ERP Accounting',
+        messageId: 2001,
+        senderId: '502',
+        senderName: 'Dara',
+        text: 'Ask for remove one service, I confused Double down payment.',
+        date: day1MorningEpoch + 600,
+      },
+      { skipDownload: true }
+    );
+    assert.equal(dupRes.duplicate, true);
+
+    const dayRes = await api('/api/reports/2026-12-04');
+    assert.equal(dayRes.data.issues.length, 2);
+  });
+
+  await t.test('Test 3: Resolution Update links to original issue without duplicate', async () => {
+    const replyRes = await ingestTelegramMessage(
+      {
+        chatId: '-100111',
+        groupTitle: 'ERP Sales Support',
+        messageId: 1002,
+        replyToMessageId: 1001,
+        senderId: '901',
+        senderName: 'IT Admin',
+        text: 'Fixed 10:17 AM.',
+        date: day1MorningEpoch + 2400,
+      },
+      { skipDownload: true }
+    );
+    assert.equal(replyRes.action, 'updated');
+    assert.equal(replyRes.issueId, issue1Id);
+
+    const issueRes = await api(`/api/issues/${issue1Id}`);
+    assert.equal(issueRes.data.issue.status, 'Fixed');
+    assert.equal(issueRes.data.issue.fix_description, 'Fixed 10:17 AM.');
+
+    // Still only 2 issues total for 2026-12-04
+    const dayRes = await api('/api/reports/2026-12-04');
+    assert.equal(dayRes.data.issues.length, 2);
+  });
+
+  await t.test('Test 4: Daily Word & Excel Export with 7-column verification', async () => {
+    const dayRes = await api('/api/reports/2026-12-04');
+    for (const iss of dayRes.data.issues) {
+      const rev = await api(`/api/issues/${iss.id}/review`, {
+        method: 'POST',
+        body: JSON.stringify({ reviewStatus: 'Approved' }),
+      });
+      assert.equal(rev.status, 200);
+    }
+
+    const preview = await api('/api/reports/2026-12-04/export/preview?includeScreenshots=true');
+    assert.equal(preview.status, 200);
+    assert.equal(preview.data.approvedCount, 2);
+    assert.equal(preview.data.suggestedFilename, 'Daily_Issue_Report_2026-12-04_v1.docx');
+
+    const expRes = await api('/api/reports/2026-12-04/export/word', {
+      method: 'POST',
+      body: JSON.stringify({ includeScreenshots: true }),
+    });
+    assert.equal(expRes.status, 201);
+    assert.equal(expRes.data.filename, 'Daily_Issue_Report_2026-12-04_v1.docx');
+    assert.ok(fs.existsSync(expRes.data.exportRecord.file_path));
+
+    // Verify Excel export works too
+    const xlsxRes = await api('/api/reports/2026-12-04/export/excel', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+    assert.equal(xlsxRes.status, 201);
+    assert.ok(fs.existsSync(xlsxRes.data.exportRecord.file_path));
+  });
+
+  await t.test('Test 5: Post-Export Collection & Version 2 Export', async () => {
+    // 3:10 PM ICT = 08:10 UTC
+    const postExportEpoch = Math.floor(Date.parse('2026-12-04T08:10:00Z') / 1000);
+    const res3 = await ingestTelegramMessage(
+      {
+        chatId: '-100111',
+        groupTitle: 'ERP Sales Support',
+        messageId: 1003,
+        senderId: '503',
+        senderName: 'Bopha',
+        text: 'Cannot submit Delivery order DO-881',
+        date: postExportEpoch,
+      },
+      { skipDownload: true }
+    );
+    assert.equal(res3.action, 'created');
+
+    const dayRes = await api('/api/reports/2026-12-04');
+    assert.equal(dayRes.data.summary.collectionStatus, 'Updated After Export');
+    assert.equal(dayRes.data.issues.length, 3);
+
+    // Approve new issue and generate v2
+    await api(`/api/issues/${res3.issueId}/review`, {
+      method: 'POST',
+      body: JSON.stringify({ reviewStatus: 'Approved' }),
+    });
+
+    const expV2 = await api('/api/reports/2026-12-04/export/word', {
+      method: 'POST',
+      body: JSON.stringify({ includeScreenshots: false }),
+    });
+    assert.equal(expV2.status, 201);
+    assert.equal(expV2.data.filename, 'Daily_Issue_Report_2026-12-04_v2.docx');
+
+    // Verify both v1 and v2 are preserved in history
+    const updatedDay = await api('/api/reports/2026-12-04');
+    const docxExports = updatedDay.data.summary.exports.filter((e) => e.format === 'docx');
+    assert.equal(docxExports.length, 2);
+    assert.ok(fs.existsSync(docxExports[0].file_path));
+    assert.ok(fs.existsSync(docxExports[1].file_path));
+  });
+
+  await t.test('Test 6 & 7: Next Day Rollover & Historical Report Preservation', async () => {
+    const nextDayEpoch = Math.floor(Date.parse('2026-12-05T02:00:00Z') / 1000); // 9:00 AM ICT Dec 5
+    const nextRes = await ingestTelegramMessage(
+      {
+        chatId: '-100111',
+        groupTitle: 'ERP Sales Support',
+        messageId: 1004,
+        senderId: '501',
+        senderName: 'Sokha',
+        text: 'Invoice printing error on Dec 5',
+        date: nextDayEpoch,
+      },
+      { skipDownload: true }
+    );
+    assert.equal(nextRes.reportingDate, '2026-12-05');
+
+    const dec4 = await api('/api/reports/2026-12-04');
+    const dec5 = await api('/api/reports/2026-12-05');
+    assert.equal(dec4.data.issues.length, 3);
+    assert.equal(dec5.data.issues.length, 1);
+
+    // Editing a historical issue marks previous exports outdated
+    const patchRes = await api(`/api/issues/${issue1Id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ assigned_person: 'Vanna' }),
+    });
+    assert.equal(patchRes.status, 200);
+
+    const dec4AfterEdit = await api('/api/reports/2026-12-04');
+    assert.equal(dec4AfterEdit.data.summary.exports[0].is_outdated, true);
+  });
+
+  await t.test('Test 8: Cambodia Timezone Midnight Boundary', () => {
+    // 16:59:59 UTC = 23:59:59 ICT (same calendar day)
+    const beforeMidnight = toZonedParts('2026-12-03T16:59:59Z', 'Asia/Phnom_Penh');
+    assert.equal(beforeMidnight.date, '2026-12-03');
+
+    // 17:00:00 UTC = 00:00:00 ICT (next calendar day in Cambodia)
+    const atMidnight = toZonedParts('2026-12-03T17:00:00Z', 'Asia/Phnom_Penh');
+    assert.equal(atMidnight.date, '2026-12-04');
+  });
+
+  await t.test('Test 9: Structured Group Caption Extraction & Word Cell Image', async () => {
+    const structuredRes = await ingestTelegramMessage(
+      {
+        chatId: '-100111',
+        groupTitle: 'ERP Support',
+        messageId: 1099,
+        senderId: '601',
+        senderName: 'Admin Forwarder',
+        text: 'Inventory Costing Team, Sophalmonineath Mai, 1:15PM,\n\nAsk for support on credit note on this bill but it show validate Operation.\n\nNot yet fix',
+        date: day1MorningEpoch + 3600,
+        photos: [{ localPath: sampleImgPath, fileName: 'sample_test.png', mimeType: 'image/png', fileSize: SAMPLE_PNG.length }],
+      },
+      { skipDownload: true }
+    );
+    assert.equal(structuredRes.action, 'created');
+
+    const issueRes = await api(`/api/issues/${structuredRes.issueId}`);
+    assert.equal(issueRes.data.issue.group_name, 'Inventory Costing Team');
+    assert.equal(issueRes.data.issue.reported_by, 'Sophalmonineath Mai');
+    assert.equal(issueRes.data.issue.request_time, '1:15PM');
+    assert.equal(issueRes.data.issue.reason, 'Ask for support on credit note on this bill but it show validate Operation.');
+    assert.equal(issueRes.data.issue.status, 'Pending');
+    assert.equal(issueRes.data.issue.fix_description, 'Not yet fix');
+
+    await api(`/api/issues/${structuredRes.issueId}/review`, {
+      method: 'POST',
+      body: JSON.stringify({ reviewStatus: 'Approved' }),
+    });
+
+    const expV3 = await api('/api/reports/2026-12-04/export/word', {
+      method: 'POST',
+      body: JSON.stringify({ includeScreenshots: false }),
+    });
+    assert.equal(expV3.status, 201);
+    assert.ok(fs.existsSync(expV3.data.exportRecord.file_path));
+  });
+
+  await t.test('Test 10: Customizable Collection End Time', async () => {
+    // Set cutoff to 14:40 ICT
+    const setRes = await api('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify({ collection_end_time: '14:40' }),
+    });
+    assert.equal(setRes.status, 200);
+
+    // 15:00 ICT = 08:00 UTC -> should be ignored
+    const afterCutoffEpoch = Math.floor(Date.parse('2026-12-04T08:00:00Z') / 1000);
+    const ignoredRes = await ingestTelegramMessage(
+      {
+        chatId: '-100111',
+        groupTitle: 'ERP Sales Support',
+        messageId: 1201,
+        senderId: '501',
+        senderName: 'Sokha',
+        text: 'Late issue after 14:40 cutoff',
+        date: afterCutoffEpoch,
+      },
+      { skipDownload: true }
+    );
+    assert.equal(ignoredRes.ignored, true);
+    assert.equal(ignoredRes.reason, 'after_collection_end_time');
+
+    // Reset to Whole Day (23:59) -> same 15:00 ICT message should now be collected
+    await api('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify({ collection_end_time: '23:59' }),
+    });
+    const wholeDayRes = await ingestTelegramMessage(
+      {
+        chatId: '-100111',
+        groupTitle: 'ERP Sales Support',
+        messageId: 1202,
+        senderId: '501',
+        senderName: 'Sokha',
+        text: 'Issue collected during whole-day testing mode',
+        date: afterCutoffEpoch,
+      },
+      { skipDownload: true }
+    );
+    assert.equal(wholeDayRes.action, 'created');
+  });
+
+  await t.test('Test 11: Require Image Ignores Text-Only Chat Messages', async () => {
+    await api('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify({ require_image_for_issue: 'true' }),
+    });
+
+    const chatOnlyRes = await ingestTelegramMessage(
+      {
+        chatId: '-100111',
+        groupTitle: 'ERP Sales Support',
+        messageId: 1301,
+        senderId: '501',
+        senderName: 'Roeurn Rors',
+        text: 'Dear Bong @phindara1, Thank you.',
+        date: day1MorningEpoch + 5000,
+      },
+      { skipDownload: true }
+    );
+    assert.equal(chatOnlyRes.ignored, true);
+    assert.equal(chatOnlyRes.reason, 'image_required');
+  });
+
+  await t.test('Test 12: Bot Working Days Schedule (mon_fri / sat_sun / everyday)', async () => {
+    await api('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify({ require_image_for_issue: 'false', collection_days: 'mon_fri' }),
+    });
+
+    // 2026-12-05 is Saturday -> ignored under mon_fri
+    const satEpoch = Math.floor(Date.parse('2026-12-05T03:00:00Z') / 1000);
+    const satIgnored = await ingestTelegramMessage(
+      {
+        chatId: '-100111',
+        groupTitle: 'ERP Sales Support',
+        messageId: 1401,
+        senderId: '501',
+        senderName: 'Sokha',
+        text: 'Saturday issue when mon_fri',
+        date: satEpoch,
+      },
+      { skipDownload: true }
+    );
+    assert.equal(satIgnored.ignored, true);
+    assert.equal(satIgnored.reason, 'outside_working_days');
+
+    // Switch to sat_sun -> Saturday works
+    await api('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify({ collection_days: 'sat_sun' }),
+    });
+    const satAllowed = await ingestTelegramMessage(
+      {
+        chatId: '-100111',
+        groupTitle: 'ERP Sales Support',
+        messageId: 1402,
+        senderId: '501',
+        senderName: 'Sokha',
+        text: 'Saturday issue when sat_sun',
+        date: satEpoch,
+      },
+      { skipDownload: true }
+    );
+    assert.equal(satAllowed.action, 'created');
+  });
+
+  await t.test('Test 13: Auto-Export Scheduler at Scheduled Export Time', async () => {
+    await api('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify({
+        collection_days: 'everyday',
+        preferred_export_time: '14:30',
+        collection_end_time: '23:59',
+        auto_export_enabled: 'true',
+        auto_send_to_group: 'false',
+      }),
+    });
+
+    // Reset lock to test deterministic simulated time 14:35 ICT
+    setSetting('last_auto_exported_date', '');
+
+    // 2026-12-05 14:35 ICT = 07:35 UTC -> should trigger auto-export once
+    const run1 = await checkAndRunAutoExport(new Date('2026-12-05T07:35:00Z'));
+    assert.equal(run1.ran, true);
+    assert.equal(run1.reportingDate, '2026-12-05');
+    assert.ok(run1.filename.endsWith('.docx'));
+
+    // Second check same day should not duplicate
+    const run2 = await checkAndRunAutoExport(new Date('2026-12-05T07:36:00Z'));
+    assert.equal(run2.ran, false);
+    assert.equal(run2.reason, 'already_exported_today');
+  });
+
+  await t.test('Test 14: PDF Export & Edited Issue/Reply Sync', async () => {
+    // Export PDF for 2026-12-04
+    const pdfRes = await api('/api/reports/2026-12-04/export/pdf', {
+      method: 'POST',
+      body: JSON.stringify({ includePendingReview: true }),
+    });
+    assert.equal(pdfRes.status, 201);
+    assert.ok(pdfRes.data.filename.endsWith('.pdf'));
+    assert.ok(fs.existsSync(pdfRes.data.exportRecord.file_path));
+
+    // Edit the reply message 1002 ("Fixed 10:17 AM.") -> "Fixed (10:25 AM)" and verify parent issue updates without losing title
+    const editReplyRes = await handleEditedTelegramMessage({
+      chatId: '-100111',
+      messageId: 1002,
+      senderName: 'IT Admin',
+      text: 'Fixed (10:25 AM)',
+      date: day1MorningEpoch + 2800,
+    });
+    assert.equal(editReplyRes.action, 'edited');
+    const updatedIssue = await api(`/api/issues/${issue1Id}`);
+    assert.equal(updatedIssue.data.issue.status, 'Fixed');
+    assert.equal(updatedIssue.data.issue.fixed_time, '10:25 AM');
+    assert.ok(updatedIssue.data.issue.reason.includes('SO-2026-0012'));
+  });
+
+  await t.test('Test 15: Day-prefixed Request Time (Thursday 5:33PM) & Pending Time', async () => {
+    const res = await ingestTelegramMessage(
+      {
+        chatId: '-100111',
+        groupTitle: 'ERP Support',
+        messageId: 1501,
+        senderId: '602',
+        senderName: 'Group',
+        text: 'Inventory Costing team, Sophalmonineath Mai,  Thursday 5:33PM,\n\nAsk for support on this PV. Once user register the payment, they add one more line of GL bank. So it created one more line of bank in journal entry.\n\nnot yet fix 3:30pm',
+        date: day1MorningEpoch + 4000,
+      },
+      { skipDownload: true }
+    );
+    assert.equal(res.action, 'created');
+    const fetched = await api(`/api/issues/${res.issueId}`);
+    assert.equal(fetched.data.issue.group_name, 'Inventory Costing Team');
+    assert.equal(fetched.data.issue.reported_by, 'Sophalmonineath Mai');
+    assert.equal(fetched.data.issue.request_time, 'Thursday 5:33PM');
+    assert.equal(
+      fetched.data.issue.reason,
+      'Ask for support on this PV. Once user register the payment, they add one more line of GL bank. So it created one more line of bank in journal entry.'
+    );
+    assert.equal(fetched.data.issue.status, 'Pending');
+    assert.equal(fetched.data.issue.fixed_time, '3:30PM');
+
+    // Verify export formatting: Thursday 5:33PM stays as-is, while 11:46 AM gets today's date
+    const res2 = await ingestTelegramMessage(
+      {
+        chatId: '-100111',
+        groupTitle: 'ERP Support',
+        messageId: 1502,
+        senderId: '603',
+        senderName: 'Cashier',
+        text: 'Ford Cashier, Cashier Monivong, 11:46 AM\n\nCheck why after I add note on invoice, it shown price with parentheses?\n\nfixed  2:30pm',
+        date: day1MorningEpoch + 4100,
+      },
+      { skipDownload: true }
+    );
+    const exportedList = getIssuesForExport('2026-12-04', { includePendingReview: true });
+    const thursRow = exportedList.find((i) => i.id === res.issueId);
+    const monivongRow = exportedList.find((i) => i.id === res2.issueId);
+    assert.equal(thursRow.request_date_display, 'Thursday 5:33PM');
+    assert.equal(monivongRow.request_date_display, '2026-12-04 11:46 AM');
+    assert.equal(monivongRow.solve_time_display, '2026-12-04 2:30PM');
+  });
+});

@@ -1,0 +1,29 @@
+{
+  "name": "telegram-daily-issue-report",
+  "version": "1.0.0",
+  "description": "Automated Telegram Daily Issue Report Collection, Review & Word/Excel Export System",
+  "main": "src/server.js",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "build": "npm install && npm --prefix client install && npm run client:build",
+    "client:dev": "npm --prefix client run dev",
+    "client:build": "npm --prefix client run build",
+    "test": "node --test tests/e2e.test.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "docx": "^9.5.1",
+    "dotenv": "^16.4.7",
+    "exceljs": "^4.4.0",
+    "express": "^4.21.2",
+    "express-rate-limit": "^7.5.0",
+    "helmet": "^8.0.0",
+    "multer": "^1.4.5-lts.1",
+    "pdfkit": "^0.21.0",
+    "telegraf": "^4.16.3"
+  }
+}
