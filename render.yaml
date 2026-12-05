@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: telegram-daily-issue-report
+    name: tmeissue-report
     runtime: node
     plan: free
     buildCommand: npm install && npm --prefix client install --include=dev && npm run client:build
