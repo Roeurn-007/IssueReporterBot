@@ -452,6 +452,15 @@ function deleteIssue(issue) {
   });
 }
 
+async function sendExportToTelegram(exp) {
+  try {
+    const res = await apiFetch(`/reports/exports/${exp.id}/send-telegram`, { method: 'POST' });
+    notify(`Sent ${exp.filename} to ${res.sentCount} Telegram group(s)`);
+  } catch (err) {
+    notify(`Telegram send failed: ${err.message}`);
+  }
+}
+
 function deleteExport(exp) {
   askConfirm({
     title: 'Delete Exported File',
@@ -1117,6 +1126,13 @@ onUnmounted(() => {
                   <td class="px-3 py-2">{{ exp.exported_by }}</td>
                   <td class="px-3 py-2 text-slate-500">{{ exp.created_at }}</td>
                   <td class="px-3 py-2 text-right space-x-3">
+                    <button
+                      @click="sendExportToTelegram(exp)"
+                      title="Send to Telegram Group"
+                      class="inline-flex items-center gap-1 font-medium text-emerald-700 hover:underline"
+                    >
+                      <Send class="h-3.5 w-3.5" /> Send Telegram
+                    </button>
                     <a
                       :href="getAuthFileUrl(`/reports/exports/${exp.id}/download`)"
                       target="_blank"

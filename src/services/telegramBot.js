@@ -880,12 +880,16 @@ async function sendToTelegramGroup(chatId, text, localImagePath = null) {
 }
 
 async function sendDocumentToTelegramGroup(chatId, filePath, filename, caption = '') {
-  if (!botInstance || !filePath || !fs.existsSync(filePath)) {
-    return null;
+  if (!botInstance) {
+    throw new Error('Telegram bot is not running');
   }
+  if (!filePath || !fs.existsSync(filePath)) {
+    throw new Error('Export file not found on disk');
+  }
+  const fileBuffer = fs.readFileSync(filePath);
   return botInstance.telegram.sendDocument(
     String(chatId),
-    { source: fs.createReadStream(filePath), filename },
+    { source: fileBuffer, filename },
     caption ? { caption } : undefined
   );
 }

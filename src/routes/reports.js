@@ -11,6 +11,7 @@ const {
 const { getIssuesForExport, generateWordReport } = require('../services/docxExporter');
 const { generateExcelReport } = require('../services/excelExporter');
 const { generatePdfReport } = require('../services/pdfExporter');
+const { sendDocumentToTelegramGroup } = require('../services/telegramBot');
 const { emitDashboardEvent } = require('../services/eventBus');
 
 const router = express.Router();
@@ -57,6 +58,47 @@ router.delete('/exports/:exportId', (req, res) => {
   }
   db.prepare('DELETE FROM export_history WHERE id = ?').run(exportId);
   res.json({ deleted: true });
+});
+
+router.post('/exports/:exportId/send-telegram', async (req, res) => {
+  try {
+    const exportId = Number(req.params.exportId);
+    const db = getDb();
+    const record = db.prepare('SELECT * FROM export_history WHERE id = ?').get(exportId);
+    if (!record) {
+      return res.status(404).json({ error: 'Export record not found' });
+    }
+    const groups = db.prepare('SELECT chat_id, title FROM telegram_groups WHERE is_enabled = 1').all();
+    if (groups.length === 0) {
+      return res.status(400).json({ error: 'No enabled Telegram groups found' });
+    }
+    const cleanFilename = `Daily_Issue_Report_${record.reporting_date}.${record.format || 'docx'}`;
+    const caption = [
+      'Dear Bong,',
+      '',
+      'I would like to submit the document that collects all reports from Microsoft Teams in this file.',
+      '',
+      'Thank you, Bongs.',
+    ].join('\n');
+
+    let sentCount = 0;
+    const errors = [];
+    for (const grp of groups) {
+      try {
+        await sendDocumentToTelegramGroup(grp.chat_id, record.file_path, cleanFilename, caption);
+        sentCount += 1;
+      } catch (err) {
+        errors.push(`${grp.title}: ${err.message}`);
+      }
+    }
+
+    if (sentCount === 0 && errors.length > 0) {
+      return res.status(502).json({ error: errors.join('; ') });
+    }
+    res.json({ sentCount, errors });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 router.get('/:date', (req, res) => {
