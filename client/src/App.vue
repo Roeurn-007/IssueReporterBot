@@ -147,6 +147,8 @@ function connectSSE() {
       if (evt.type === 'issue_ingested' || evt.type === 'issue_created' || evt.type === 'issue_updated' || evt.type === 'issue_reviewed' || evt.type === 'report_exported') {
         notify(`Live update: ${evt.type.replace('_', ' ')}`);
         refreshCurrentView();
+      } else if (evt.type === 'auto_export_error') {
+        notify(`Auto-Export Telegram Error: ${evt.payload?.error || 'Failed to send'}`);
       } else if (evt.type === 'bot_status') {
         botStatus.value = evt.payload;
       }

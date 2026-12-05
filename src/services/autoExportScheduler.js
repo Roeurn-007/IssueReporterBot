@@ -83,6 +83,7 @@ async function checkAndRunAutoExport(now = new Date()) {
         } catch (err) {
           console.error(`[AutoExport] Failed sending to group ${grp.chat_id}:`, err.message);
           errors.push(err.message);
+          emitDashboardEvent('auto_export_error', { chatId: grp.chat_id, error: err.message });
         }
       }
     }
