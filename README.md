@@ -78,7 +78,7 @@ This repository includes [render.yaml](render.yaml) for **Render** deployment.
 1. Push this repository to GitHub (make sure `.env` and `storage/` are **not** committed — `.gitignore` already excludes them).
 2. In Render, click **New + → Blueprint** (or **Web Service**) and connect your GitHub repo.
 3. Render automatically uses:
-   - **Build Command**: `npm install && npm --prefix client install && npm run client:build`
+   - **Build Command**: `npm install && npm --prefix client install --include=dev && npm run client:build`
    - **Start Command**: `npm start`
    - **Health Check Path**: `/api/health`
 4. Set these secret environment variables in the Render dashboard:

@@ -3,7 +3,7 @@ services:
     name: telegram-daily-issue-report
     runtime: node
     plan: free
-    buildCommand: npm install && npm --prefix client install && npm run client:build
+    buildCommand: npm install && npm --prefix client install --include=dev && npm run client:build
     startCommand: npm start
     healthCheckPath: /api/health
     envVars:

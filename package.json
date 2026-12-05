@@ -9,7 +9,7 @@
   "scripts": {
     "start": "node src/server.js",
     "dev": "node --watch src/server.js",
-    "build": "npm install && npm --prefix client install && npm run client:build",
+    "build": "npm install && npm --prefix client install --include=dev && npm run client:build",
     "client:dev": "npm --prefix client run dev",
     "client:build": "npm --prefix client run build",
     "test": "node --test tests/e2e.test.js"
