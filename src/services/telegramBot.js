@@ -16,6 +16,8 @@ const {
 const { extractIssueFields } = require('./issueExtractor');
 const { emitDashboardEvent } = require('./eventBus');
 
+const ipv4Agent = new https.Agent({ family: 4, keepAlive: true });
+
 let botInstance = null;
 let botState = {
   status: 'standby', // 'standby' | 'running' | 'error'
@@ -66,7 +68,92 @@ function buildTelegramLink(chatId, messageId, username = null) {
 }
 
 /**
- * Download a URL to a Buffer using Node's https with IPv4 preference (avoids Windows IPv6 fetch failures).
+ * Call Telegram Bot API directly over IPv4 (supports JSON body or multipart/form-data file upload).
+ */
+function callTelegramApiIPv4(method, { json = null, fields = null, file = null } = {}) {
+  const token = getActiveBotToken();
+  if (!token) {
+    return Promise.reject(new Error('Telegram bot token is not configured'));
+  }
+
+  let headers = {};
+  let bodyBuffer;
+
+  if (file) {
+    const boundary = `----TgIssueBoundary${crypto.randomBytes(12).toString('hex')}`;
+    const parts = [];
+    for (const [key, val] of Object.entries(fields || {})) {
+      if (val !== undefined && val !== null && val !== '') {
+        parts.push(
+          Buffer.from(
+            `--${boundary}\r\nContent-Disposition: form-data; name="${key}"\r\n\r\n${val}\r\n`,
+            'utf8'
+          )
+        );
+      }
+    }
+    parts.push(
+      Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="${file.fieldName}"; filename="${file.filename}"\r\nContent-Type: ${file.contentType || 'application/octet-stream'}\r\n\r\n`,
+        'utf8'
+      )
+    );
+    parts.push(file.buffer);
+    parts.push(Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8'));
+    bodyBuffer = Buffer.concat(parts);
+    headers = {
+      'Content-Type': `multipart/form-data; boundary=${boundary}`,
+      'Content-Length': bodyBuffer.length,
+    };
+  } else {
+    bodyBuffer = Buffer.from(JSON.stringify(json || {}), 'utf8');
+    headers = {
+      'Content-Type': 'application/json',
+      'Content-Length': bodyBuffer.length,
+    };
+  }
+
+  return new Promise((resolve, reject) => {
+    const req = https.request(
+      {
+        hostname: 'api.telegram.org',
+        port: 443,
+        path: `/bot${token}/${method}`,
+        method: 'POST',
+        agent: ipv4Agent,
+        family: 4,
+        timeout: 30000,
+        headers,
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const raw = Buffer.concat(chunks).toString('utf8');
+          try {
+            const parsed = JSON.parse(raw);
+            if (!parsed.ok) {
+              return reject(new Error(parsed.description || `Telegram API error (${res.statusCode})`));
+            }
+            resolve(parsed.result);
+          } catch {
+            reject(new Error(`Invalid Telegram response (${res.statusCode}): ${raw.slice(0, 120)}`));
+          }
+        });
+      }
+    );
+
+    req.on('error', reject);
+    req.on('timeout', () => {
+      req.destroy(new Error(`Timeout calling Telegram ${method}`));
+    });
+    req.write(bodyBuffer);
+    req.end();
+  });
+}
+
+/**
+ * Download a URL to a Buffer using Node's https with IPv4 preference (avoids Windows/Render IPv6 fetch failures).
  */
 function downloadUrlToBuffer(url, redirectsLeft = 3) {
   return new Promise((resolve, reject) => {
@@ -92,8 +179,17 @@ function downloadUrlToBuffer(url, redirectsLeft = 3) {
   });
 }
 
+async function getTelegramFileUrlIPv4(fileId) {
+  const token = getActiveBotToken();
+  const fileInfo = await callTelegramApiIPv4('getFile', { json: { file_id: fileId } });
+  if (!fileInfo || !fileInfo.file_path) {
+    throw new Error('Telegram file_path missing');
+  }
+  return `https://api.telegram.org/file/bot${token}/${fileInfo.file_path}`;
+}
+
 /**
- * Download a file from Telegram using Telegraf's telegram.getFileLink and save locally.
+ * Download a file from Telegram over IPv4 and save locally.
  */
 async function downloadAttachment(attachmentId) {
   const db = getDb();
@@ -104,7 +200,7 @@ async function downloadAttachment(attachmentId) {
     return att;
   }
 
-  if (!botInstance) {
+  if (!getActiveBotToken()) {
     db.prepare(
       `UPDATE issue_attachments
        SET download_status = 'failed',
@@ -117,15 +213,15 @@ async function downloadAttachment(attachmentId) {
   }
 
   try {
-    const fileUrl = await botInstance.telegram.getFileLink(att.telegram_file_id);
-    const buffer = await downloadUrlToBuffer(fileUrl.href);
+    const fileUrl = await getTelegramFileUrlIPv4(att.telegram_file_id);
+    const buffer = await downloadUrlToBuffer(fileUrl);
 
     // Basic image signature validation
     if (buffer.length < 16) {
       throw new Error('Downloaded file is empty or too small');
     }
 
-    const ext = path.extname(fileUrl.pathname) || '.jpg';
+    const ext = path.extname(new URL(fileUrl).pathname) || '.jpg';
     const fileName = `issue_${att.issue_id}_${att.id}_${crypto.randomBytes(4).toString('hex')}${ext}`;
     const fullPath = path.join(config.paths.screenshots, fileName);
     fs.writeFileSync(fullPath, buffer);
@@ -510,11 +606,15 @@ async function ingestTelegramMessage(msg, options = {}) {
 
   // React immediately on collection if mode is 'on_collect'
   const reactMode = getSetting('react_on_collect', 'on_approve');
-  if (reactMode === 'on_collect' && botInstance && result.issueId && result.action !== 'attached_media') {
+  if (reactMode === 'on_collect' && getActiveBotToken() && result.issueId && result.action !== 'attached_media') {
     try {
-      await botInstance.telegram.setMessageReaction(chatId, messageId, [
-        { type: 'emoji', emoji: '❤️' },
-      ]);
+      await callTelegramApiIPv4('setMessageReaction', {
+        json: {
+          chat_id: String(chatId),
+          message_id: Number(messageId),
+          reaction: [{ type: 'emoji', emoji: '❤️' }],
+        },
+      });
     } catch {
       // Ignore if group disables reactions
     }
@@ -736,7 +836,9 @@ async function startTelegramBot(overrideToken = null) {
   }
 
   try {
-    const bot = new Telegraf(token);
+    const bot = new Telegraf(token, {
+      telegram: { agent: ipv4Agent },
+    });
 
     bot.on(['text', 'photo', 'document'], async (ctx) => {
       try {
@@ -784,8 +886,8 @@ async function startTelegramBot(overrideToken = null) {
       const photos = await bot.telegram.getUserProfilePhotos(me.id, 0, 1);
       if (photos && photos.total_count > 0 && photos.photos[0] && photos.photos[0].length > 0) {
         const biggest = photos.photos[0][photos.photos[0].length - 1];
-        const link = await bot.telegram.getFileLink(biggest.file_id);
-        const buf = await downloadUrlToBuffer(link.href);
+        const link = await getTelegramFileUrlIPv4(biggest.file_id);
+        const buf = await downloadUrlToBuffer(link);
         if (buf && buf.length > 16) {
           avatarPath = path.join(config.paths.screenshots, 'bot_avatar.jpg');
           fs.writeFileSync(avatarPath, buf);
@@ -842,7 +944,7 @@ function stopTelegramBot() {
  */
 async function reactHeartToIssues(issueIds = []) {
   const reactMode = getSetting('react_on_collect', 'on_approve');
-  if (reactMode === 'disabled' || reactMode === 'false' || !botInstance || !Array.isArray(issueIds) || issueIds.length === 0) {
+  if (reactMode === 'disabled' || reactMode === 'false' || !getActiveBotToken() || !Array.isArray(issueIds) || issueIds.length === 0) {
     return;
   }
   const db = getDb();
@@ -856,9 +958,13 @@ async function reactHeartToIssues(issueIds = []) {
 
   for (const m of msgs) {
     try {
-      await botInstance.telegram.setMessageReaction(m.chat_id, m.message_id, [
-        { type: 'emoji', emoji: '❤️' },
-      ]);
+      await callTelegramApiIPv4('setMessageReaction', {
+        json: {
+          chat_id: String(m.chat_id),
+          message_id: Number(m.message_id),
+          reaction: [{ type: 'emoji', emoji: '❤️' }],
+        },
+      });
     } catch {
       // Ignore if group disables reactions or message is too old
     }
@@ -866,95 +972,50 @@ async function reactHeartToIssues(issueIds = []) {
 }
 
 async function sendToTelegramGroup(chatId, text, localImagePath = null) {
-  if (!botInstance) {
-    return null;
+  if (!getActiveBotToken()) {
+    throw new Error('Telegram bot token is not configured');
   }
   if (localImagePath && fs.existsSync(localImagePath)) {
-    return botInstance.telegram.sendPhoto(
-      String(chatId),
-      { source: fs.createReadStream(localImagePath) },
-      { caption: text || '' }
-    );
+    const fileBuffer = fs.readFileSync(localImagePath);
+    const caption = (text || '').slice(0, 1024);
+    const ext = path.extname(localImagePath).toLowerCase();
+    const contentType = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
+    return callTelegramApiIPv4('sendPhoto', {
+      fields: {
+        chat_id: String(chatId),
+        caption,
+      },
+      file: {
+        fieldName: 'photo',
+        filename: path.basename(localImagePath),
+        contentType,
+        buffer: fileBuffer,
+      },
+    });
   }
-  return botInstance.telegram.sendMessage(String(chatId), text || '(No text)');
+  return callTelegramApiIPv4('sendMessage', {
+    json: {
+      chat_id: String(chatId),
+      text: text || '(No text)',
+    },
+  });
 }
 
 async function sendDocumentToTelegramGroup(chatId, filePath, filename, caption = '') {
-  const token = getActiveBotToken();
-  if (!token) {
-    throw new Error('Telegram bot token is not configured');
-  }
   if (!filePath || !fs.existsSync(filePath)) {
     throw new Error('Export file not found on disk');
   }
-
-  const fileBuffer = fs.readFileSync(filePath);
-  const boundary = `----TgIssueBoundary${crypto.randomBytes(12).toString('hex')}`;
-  const parts = [];
-
-  const addField = (name, value) => {
-    parts.push(
-      Buffer.from(
-        `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`,
-        'utf8'
-      )
-    );
-  };
-
-  addField('chat_id', String(chatId));
-  if (caption) {
-    addField('caption', caption);
-  }
-
-  parts.push(
-    Buffer.from(
-      `--${boundary}\r\nContent-Disposition: form-data; name="document"; filename="${filename}"\r\nContent-Type: application/octet-stream\r\n\r\n`,
-      'utf8'
-    )
-  );
-  parts.push(fileBuffer);
-  parts.push(Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8'));
-
-  const bodyBuffer = Buffer.concat(parts);
-
-  return new Promise((resolve, reject) => {
-    const req = https.request(
-      {
-        hostname: 'api.telegram.org',
-        port: 443,
-        path: `/bot${token}/sendDocument`,
-        method: 'POST',
-        family: 4,
-        timeout: 30000,
-        headers: {
-          'Content-Type': `multipart/form-data; boundary=${boundary}`,
-          'Content-Length': bodyBuffer.length,
-        },
-      },
-      (res) => {
-        const chunks = [];
-        res.on('data', (c) => chunks.push(c));
-        res.on('end', () => {
-          const raw = Buffer.concat(chunks).toString('utf8');
-          try {
-            const json = JSON.parse(raw);
-            if (!json.ok) {
-              return reject(new Error(json.description || `Telegram API error (${res.statusCode})`));
-            }
-            resolve(json.result);
-          } catch {
-            reject(new Error(`Invalid Telegram response (${res.statusCode}): ${raw.slice(0, 120)}`));
-          }
-        });
-      }
-    );
-
-    req.on('error', reject);
-    req.on('timeout', () => {
-      req.destroy(new Error('Timeout uploading document to Telegram'));
-    });
-    req.write(bodyBuffer);
-    req.end();
+  return callTelegramApiIPv4('sendDocument', {
+    fields: {
+      chat_id: String(chatId),
+      caption,
+    },
+    file: {
+      fieldName: 'document',
+      filename,
+      contentType: 'application/octet-stream',
+      buffer: fs.readFileSync(filePath),
+    },
   });
 }
 

@@ -102,6 +102,8 @@ const newGroup = ref({ chatId: '', title: '' });
 const botTokenInput = ref('');
 const manualMsg = ref({ chatId: '', groupTitle: 'ERP Support', senderName: 'Staff User', text: '', sendToTelegram: true });
 const manualImageFile = ref(null);
+const manualFileInputRef = ref(null);
+const sendingManual = ref(false);
 const newAdmin = ref({ username: '', displayName: '', password: '' });
 const statusBanner = ref('');
 const currentClock = ref('');
@@ -128,12 +130,12 @@ function updateClock() {
   }
 }
 
-function notify(msg) {
+function notify(msg, type = 'success') {
   const id = Date.now() + Math.random();
-  toasts.value = [...toasts.value, { id, message: msg }];
+  toasts.value = [...toasts.value, { id, message: msg, type }];
   setTimeout(() => {
     toasts.value = toasts.value.filter((t) => t.id !== id);
-  }, 4000);
+  }, 5000);
 }
 
 function connectSSE() {
@@ -206,14 +208,21 @@ function logout() {
 }
 
 async function loadInitialData() {
-  const [todayRes, botRes, setRes] = await Promise.all([
+  const [todayRes, botRes, setRes, grpRes] = await Promise.all([
     apiFetch('/reports/today'),
     apiFetch('/telegram/status'),
     apiFetch('/settings'),
+    apiFetch('/telegram/groups'),
   ]);
   todaySummary.value = todayRes.summary;
   botStatus.value = botRes.bot;
   settings.value = setRes.settings;
+  groups.value = grpRes.groups || [];
+  if (groups.value.length > 0 && !manualMsg.value.chatId) {
+    const firstEnabled = groups.value.find((g) => g.is_enabled) || groups.value[0];
+    manualMsg.value.chatId = firstEnabled.chat_id;
+    manualMsg.value.groupTitle = firstEnabled.title;
+  }
   updateClock();
   if (!selectedDate.value && todayRes.summary) {
     selectedDate.value = todayRes.summary.reportingDate;
@@ -459,7 +468,7 @@ async function sendExportToTelegram(exp) {
     const res = await apiFetch(`/reports/exports/${exp.id}/send-telegram`, { method: 'POST' });
     notify(`Sent ${exp.filename} to ${res.sentCount} Telegram group(s)`);
   } catch (err) {
-    notify(`Telegram send failed: ${err.message}`);
+    notify(`Telegram send failed: ${err.message}`, 'error');
   }
 }
 
@@ -551,25 +560,52 @@ function onManualImageChange(e) {
   manualImageFile.value = (e.target.files && e.target.files[0]) || null;
 }
 
-async function sendManualTestMessage() {
-  if (!manualMsg.value.chatId || (!manualMsg.value.text && !manualImageFile.value)) return;
-  const fd = new FormData();
-  fd.append('chatId', manualMsg.value.chatId);
-  fd.append('groupTitle', manualMsg.value.groupTitle);
-  fd.append('senderName', manualMsg.value.senderName);
-  fd.append('text', manualMsg.value.text);
-  fd.append('isForwarded', 'true');
-  fd.append('sendToTelegram', manualMsg.value.sendToTelegram ? 'true' : 'false');
-  if (manualImageFile.value) {
-    fd.append('image', manualImageFile.value);
+function onSelectManualGroup(e) {
+  const chosen = groups.value.find((g) => g.chat_id === e.target.value);
+  if (chosen) {
+    manualMsg.value.chatId = chosen.chat_id;
+    manualMsg.value.groupTitle = chosen.title;
   }
-  const res = await apiFetch('/telegram/ingest-manual', {
-    method: 'POST',
-    body: fd,
-  });
-  manualMsg.value.text = '';
-  manualImageFile.value = null;
-  notify(res.sentToTelegram ? 'Sent to Telegram group and saved to Today\'s Report' : 'Message saved to Today\'s Report');
+}
+
+async function sendManualTestMessage() {
+  if (!manualMsg.value.chatId) {
+    notify('Please select an authorized group or enter a Chat ID.', 'error');
+    return;
+  }
+  if (!manualMsg.value.text.trim() && !manualImageFile.value) {
+    notify('Please enter message text or upload a screenshot image.', 'error');
+    return;
+  }
+
+  sendingManual.value = true;
+  try {
+    const fd = new FormData();
+    fd.append('chatId', manualMsg.value.chatId);
+    fd.append('groupTitle', manualMsg.value.groupTitle);
+    fd.append('senderName', manualMsg.value.senderName);
+    fd.append('text', manualMsg.value.text);
+    fd.append('isForwarded', 'false');
+    fd.append('sendToTelegram', manualMsg.value.sendToTelegram ? 'true' : 'false');
+    if (manualImageFile.value) {
+      fd.append('image', manualImageFile.value);
+    }
+    const res = await apiFetch('/telegram/ingest-manual', {
+      method: 'POST',
+      body: fd,
+    });
+    manualMsg.value.text = '';
+    manualImageFile.value = null;
+    if (manualFileInputRef.value) {
+      manualFileInputRef.value.value = '';
+    }
+    notify(res.sentToTelegram ? "Sent to Telegram group and saved to Today's Report" : "Message saved to Today's Report");
+    await refreshCurrentView();
+  } catch (err) {
+    notify(`Failed to send test message: ${err.message}`, 'error');
+  } finally {
+    sendingManual.value = false;
+  }
 }
 
 async function saveSettings() {
@@ -1367,7 +1403,22 @@ onUnmounted(() => {
           <div class="mt-4 space-y-4">
             <p class="text-xs text-slate-500">Submit a Telegram issue message manually to test extraction and daily collection.</p>
             <div class="grid gap-3 sm:grid-cols-3">
-              <input v-model="manualMsg.chatId" placeholder="Chat ID (e.g. -100xxxxxxxxxx)" class="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+              <div v-if="groups.length > 0">
+                <select
+                  :value="manualMsg.chatId"
+                  @change="onSelectManualGroup"
+                  class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+                >
+                  <option value="" disabled>Select Authorized Group...</option>
+                  <option v-for="g in groups" :key="g.id" :value="g.chat_id">{{ g.title }}</option>
+                </select>
+              </div>
+              <input
+                v-else
+                v-model="manualMsg.chatId"
+                placeholder="Chat ID (e.g. -100xxxxxxxxxx)"
+                class="rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              />
               <input v-model="manualMsg.groupTitle" placeholder="Group Name" class="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
               <input v-model="manualMsg.senderName" placeholder="Reporter Name" class="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
             </div>
@@ -1376,15 +1427,19 @@ onUnmounted(() => {
               <div class="flex flex-wrap items-center gap-4">
                 <label class="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-dashed border-slate-300 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100">
                   <span>{{ manualImageFile ? manualImageFile.name : 'Upload Screenshot Image...' }}</span>
-                  <input type="file" accept="image/*" @change="onManualImageChange" class="hidden" />
+                  <input ref="manualFileInputRef" type="file" accept="image/*" @change="onManualImageChange" class="hidden" />
                 </label>
                 <label class="inline-flex items-center gap-2 text-xs text-slate-700">
                   <input type="checkbox" v-model="manualMsg.sendToTelegram" class="rounded border-slate-300" />
                   Also send to Telegram group
                 </label>
               </div>
-              <button @click="sendManualTestMessage" class="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-sm font-medium text-white hover:bg-blue-800">
-                <Send class="h-4 w-4" /> Send Test Message
+              <button
+                @click="sendManualTestMessage"
+                :disabled="sendingManual"
+                class="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-sm font-medium text-white hover:bg-blue-800 disabled:opacity-50"
+              >
+                <Send class="h-4 w-4" /> {{ sendingManual ? 'Sending...' : 'Send Test Message' }}
               </button>
             </div>
           </div>
@@ -1711,10 +1766,12 @@ onUnmounted(() => {
       <div
         v-for="t in toasts"
         :key="t.id"
-        class="flex items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-white px-4 py-3 text-xs font-medium text-slate-800 shadow-lg"
+        :class="t.type === 'error' ? 'border-rose-200 bg-rose-50 text-rose-900' : 'border-emerald-200 bg-white text-slate-800'"
+        class="flex items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs font-medium shadow-lg"
       >
         <div class="flex items-center gap-2">
-          <CheckCircle2 class="h-4 w-4 shrink-0 text-emerald-600" />
+          <AlertCircle v-if="t.type === 'error'" class="h-4 w-4 shrink-0 text-rose-600" />
+          <CheckCircle2 v-else class="h-4 w-4 shrink-0 text-emerald-600" />
           <span>{{ t.message }}</span>
         </div>
         <button @click="toasts = toasts.filter((x) => x.id !== t.id)" class="text-slate-400 hover:text-slate-600">

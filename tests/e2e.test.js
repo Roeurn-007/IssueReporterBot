@@ -552,4 +552,41 @@ test('Phase 13 Complete Daily Workflow (Tests 1-8)', async (t) => {
     assert.equal(monivongRow.request_date_display, '2026-12-04 11:46 AM');
     assert.equal(monivongRow.solve_time_display, '2026-12-04 2:30PM');
   });
+
+  await t.test('Test 16: Manual Ingestion Endpoint with Multipart Image Upload', async () => {
+    // Even under mon_fri schedule, manual testing should succeed via /api/telegram/ingest-manual
+    await api('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify({ collection_days: 'mon_fri', require_image_for_issue: 'true' }),
+    });
+
+    const fd = new FormData();
+    fd.append('chatId', '-100111');
+    fd.append('groupTitle', 'ERP Sales Support');
+    fd.append('senderName', 'Tester');
+    fd.append(
+      'text',
+      'Ford After Sale, Dara Tester, 3:45 PM,\n\nManual upload test from dashboard.\n\nNot yet fix'
+    );
+    fd.append('isForwarded', 'false');
+    fd.append('sendToTelegram', 'false');
+    fd.append('image', new Blob([SAMPLE_PNG], { type: 'image/png' }), 'manual_upload.png');
+
+    const res = await fetch(`${baseUrl}/api/telegram/ingest-manual`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${authToken}` },
+      body: fd,
+    });
+    assert.equal(res.status, 201);
+    const body = await res.json();
+    assert.equal(body.result.action, 'created');
+    assert.equal(body.sentToTelegram, false);
+
+    const fetched = await api(`/api/issues/${body.result.issueId}`);
+    assert.equal(fetched.data.issue.group_name, 'Ford After Sale');
+    assert.equal(fetched.data.issue.reported_by, 'Dara Tester');
+    assert.equal(fetched.data.issue.is_forwarded, false);
+    assert.equal(fetched.data.issue.attachments.length, 1);
+    assert.equal(fetched.data.issue.attachments[0].download_status, 'downloaded');
+  });
 });

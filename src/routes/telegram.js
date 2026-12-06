@@ -162,11 +162,12 @@ router.post('/ingest-manual', upload.single('image'), async (req, res) => {
     const result = await ingestTelegramMessage(
       {
         ...payload,
+        isForwarded: payload.isForwarded === true || payload.isForwarded === 'true',
         messageId,
         photos,
       },
       {
-        skipAuthGroupCheck: Boolean(payload.isForwarded === true || payload.isForwarded === 'true'),
+        skipAuthGroupCheck: true,
         skipDownload: true,
       }
     );
