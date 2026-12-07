@@ -16,7 +16,9 @@ process.env.APP_SECRET = 'test-secret-key';
 process.env.TELEGRAM_BOT_TOKEN = '';
 
 const { createApp } = require('../src/server');
-const { closeDb } = require('../src/db/database');
+const { closeDb, getDb } = require('../src/db/database');
+const { seedDefaults } = require('../src/db/migrations');
+const { config } = require('../src/config/env');
 const {
   ingestTelegramMessage,
   handleEditedTelegramMessage,
@@ -821,5 +823,55 @@ test('Phase 13 Complete Daily Workflow (Tests 1-8)', async (t) => {
     const recRes = await api('/api/telegram/reconnect', { method: 'POST' });
     assert.equal(recRes.status, 200);
     assert.equal(recRes.data.bot.status, 'standby');
+  });
+
+  await t.test('Test 19: Render Cold-Start Resilience (/api/health, Duplicate Webhook Retry, Multi-Group Env Seeding)', async () => {
+    // 1. Health endpoint returns ok, uptimeSeconds, and bot state
+    const healthRes = await fetch(`${baseUrl}/api/health`);
+    assert.equal(healthRes.status, 200);
+    const healthData = await healthRes.json();
+    assert.equal(healthData.ok, true);
+    assert.ok(typeof healthData.uptimeSeconds === 'number');
+
+    // 2. Duplicate Telegram webhook update_id retry (after slow cold-start) returns 200 without duplicating issues
+    const beforeDay = await api('/api/reports/2026-12-07');
+    const beforeCount = beforeDay.data.issues.length;
+
+    setSetting('telegram_bot_token', '99999999:OFFLINE_TEST_TOKEN');
+    const secret = getWebhookSecret('99999999:OFFLINE_TEST_TOKEN');
+    const dupWebhook = await fetch(`${baseUrl}/api/telegram/webhook`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-telegram-bot-api-secret-token': secret,
+      },
+      body: JSON.stringify({
+        update_id: 777001,
+        message: {
+          message_id: 1805,
+          date: Math.floor(Date.parse('2026-12-07T03:00:30Z') / 1000),
+          chat: { id: -100111, type: 'supergroup', title: 'ERP Sales Support' },
+          from: { id: 99, first_name: 'Vanna', username: 'vanna_erp' },
+          text: 'Webhook test issue collected live',
+        },
+      }),
+    });
+    assert.equal(dupWebhook.status, 200);
+    const afterDay = await api('/api/reports/2026-12-07');
+    assert.equal(afterDay.data.issues.length, beforeCount);
+
+    setSetting('telegram_bot_token', '');
+    stopTelegramBot();
+
+    // 3. Multi-group comma-separated env seeding restores all authorized groups cleanly
+    const db = getDb();
+    seedDefaults(db, {
+      ...config,
+      telegramAuthorizedGroupId: '-100701,-100702',
+      telegramAuthorizedGroupName: 'Group One, Group Two',
+    });
+    const grpRes = await api('/api/telegram/groups');
+    assert.ok(grpRes.data.groups.some((g) => g.chat_id === '-100701' && g.title === 'Group One'));
+    assert.ok(grpRes.data.groups.some((g) => g.chat_id === '-100702' && g.title === 'Group Two'));
   });
 });

@@ -21,6 +21,7 @@ const {
   downloadUrlToBuffer,
   getTelegramFileUrlIPv4,
   downloadAttachment,
+  retryPendingAttachments,
   reactHeartToIssues,
   sendToTelegramGroup,
   sendDocumentToTelegramGroup,
@@ -34,6 +35,52 @@ let botInitPromise = null;
 let pollingRetryTimer = null;
 let pollingRetryCount = 0;
 let manualStopRequested = false;
+const processedWebhookUpdates = new Set();
+
+function markAndCheckWebhookUpdateProcessed(updateId) {
+  if (updateId === undefined || updateId === null) return false;
+  const key = String(updateId);
+  if (processedWebhookUpdates.has(key)) return true;
+  processedWebhookUpdates.add(key);
+  if (processedWebhookUpdates.size > 300) {
+    const oldest = processedWebhookUpdates.values().next().value;
+    processedWebhookUpdates.delete(oldest);
+  }
+  return false;
+}
+
+function buildFallbackBotInfo(token) {
+  const botId = Number(String(token).split(':')[0]) || 0;
+  const st = getBotState();
+  return {
+    id: botId,
+    is_bot: true,
+    first_name: st.displayName || 'Bot',
+    username: st.username || 'bot',
+  };
+}
+
+function syncBotAvatarInBackground(bot, userId) {
+  setImmediate(async () => {
+    try {
+      const photos = await bot.telegram.getUserProfilePhotos(userId, 0, 1);
+      if (photos && photos.total_count > 0 && photos.photos[0] && photos.photos[0].length > 0) {
+        const biggest = photos.photos[0][photos.photos[0].length - 1];
+        const link = await getTelegramFileUrlIPv4(biggest.file_id);
+        const buf = await downloadUrlToBuffer(link);
+        if (buf && buf.length > 16) {
+          const avatarPath = path.join(config.paths.screenshots, 'bot_avatar.jpg');
+          fs.writeFileSync(avatarPath, buf);
+          const cur = getBotState();
+          setBotState({ ...cur, hasAvatar: true, avatarPath });
+          emitDashboardEvent('bot_status', getBotStatus());
+        }
+      }
+    } catch {
+      // ignore if bot has no profile photo or transient fetch error
+    }
+  });
+}
 
 function isRecoverablePollingError(errMessage = '') {
   return /\b409\b|Conflict|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|socket hang up|FetchError|network/i.test(
@@ -94,8 +141,10 @@ function createTelegrafBot(token) {
         return;
       }
 
+      const deferNetwork = getBotState().mode === 'webhook';
       const res = await ingestTelegramMessage(normalized, {
         skipAuthGroupCheck: isPrivateForward,
+        deferNetwork,
       });
 
       if (isPrivateForward && !res.ignored && !res.duplicate) {
@@ -113,7 +162,7 @@ function createTelegrafBot(token) {
       pollingRetryCount = 0;
       const normalized = normalizeTelegrafMessage(ctx, ctx.channelPost);
       if (!normalized) return;
-      await ingestTelegramMessage(normalized);
+      await ingestTelegramMessage(normalized, { deferNetwork: getBotState().mode === 'webhook' });
     } catch (err) {
       console.error('[TelegramBot] Error handling channel_post:', err.message);
     }
@@ -143,7 +192,7 @@ function createTelegrafBot(token) {
       if (ctx.chat?.type === 'private') return;
       const normalized = normalizeTelegrafMessage(ctx, ctx.editedMessage);
       if (!normalized) return;
-      await handleEditedTelegramMessage(normalized);
+      await handleEditedTelegramMessage(normalized, { deferNetwork: getBotState().mode === 'webhook' });
     } catch (err) {
       console.error('[TelegramBot] Error handling edited_message:', err.message);
     }
@@ -153,7 +202,7 @@ function createTelegrafBot(token) {
     try {
       const normalized = normalizeTelegrafMessage(ctx, ctx.editedChannelPost);
       if (!normalized) return;
-      await handleEditedTelegramMessage(normalized);
+      await handleEditedTelegramMessage(normalized, { deferNetwork: getBotState().mode === 'webhook' });
     } catch (err) {
       console.error('[TelegramBot] Error handling edited_channel_post:', err.message);
     }
@@ -209,23 +258,8 @@ async function startTelegramBot(overrideToken = null) {
       const me = await bot.telegram.getMe();
       bot.botInfo = me;
 
-      let hasAvatar = false;
-      let avatarPath = null;
-      try {
-        const photos = await bot.telegram.getUserProfilePhotos(me.id, 0, 1);
-        if (photos && photos.total_count > 0 && photos.photos[0] && photos.photos[0].length > 0) {
-          const biggest = photos.photos[0][photos.photos[0].length - 1];
-          const link = await getTelegramFileUrlIPv4(biggest.file_id);
-          const buf = await downloadUrlToBuffer(link);
-          if (buf && buf.length > 16) {
-            avatarPath = path.join(config.paths.screenshots, 'bot_avatar.jpg');
-            fs.writeFileSync(avatarPath, buf);
-            hasAvatar = true;
-          }
-        }
-      } catch {
-        // ignore if bot has no profile photo or network issue
-      }
+      const existingAvatar = path.join(config.paths.screenshots, 'bot_avatar.jpg');
+      const hasCachedAvatar = fs.existsSync(existingAvatar);
 
       const webhookBase = getWebhookBaseUrl();
       if (webhookBase) {
@@ -248,13 +282,14 @@ async function startTelegramBot(overrideToken = null) {
             webhookUrl: webhookEndpoint,
             displayName: me.first_name || me.username,
             username: me.username,
-            hasAvatar,
-            avatarPath,
+            hasAvatar: hasCachedAvatar,
+            avatarPath: hasCachedAvatar ? existingAvatar : null,
             lastError: null,
             startedAt: new Date().toISOString(),
           });
           console.log(`[TelegramBot] Webhook active at ${webhookEndpoint} (@${me.username})`);
           emitDashboardEvent('bot_status', getBotStatus());
+          syncBotAvatarInBackground(bot, me.id);
           return getBotStatus();
         } catch (whErr) {
           console.warn(`[TelegramBot] setWebhook failed (${whErr.message}), falling back to polling`);
@@ -270,11 +305,12 @@ async function startTelegramBot(overrideToken = null) {
         webhookUrl: null,
         displayName: me.first_name || me.username,
         username: me.username,
-        hasAvatar,
-        avatarPath,
+        hasAvatar: hasCachedAvatar,
+        avatarPath: hasCachedAvatar ? existingAvatar : null,
         lastError: null,
         startedAt: new Date().toISOString(),
       });
+      syncBotAvatarInBackground(bot, me.id);
 
       bot.launch({ dropPendingUpdates: false }).catch((err) => {
         if (manualStopRequested || botInstance !== bot) return;
@@ -330,8 +366,8 @@ async function handleTelegramWebhookUpdate(update) {
   if (!update || typeof update !== 'object') {
     throw new Error('Invalid Telegram update payload');
   }
-  if (!botInstance && botInitPromise) {
-    await botInitPromise;
+  if (markAndCheckWebhookUpdateProcessed(update.update_id)) {
+    return { duplicateUpdateId: true };
   }
   if (!botInstance) {
     const token = getActiveBotToken();
@@ -339,31 +375,24 @@ async function handleTelegramWebhookUpdate(update) {
       throw new Error('Telegram bot token is not configured');
     }
     const bot = createTelegrafBot(token);
-    try {
-      bot.botInfo = await bot.telegram.getMe();
-    } catch {
-      const botId = Number(token.split(':')[0]) || 0;
-      const st = getBotState();
-      bot.botInfo = {
-        id: botId,
-        is_bot: true,
-        first_name: st.displayName || 'Bot',
-        username: st.username || 'bot',
-      };
-    }
+    bot.botInfo = buildFallbackBotInfo(token);
     botInstance = bot;
     const prev = getBotState();
     setBotState({
       ...prev,
       status: 'running',
       mode: 'webhook',
-      displayName: bot.botInfo?.first_name || bot.botInfo?.username || prev.displayName,
-      username: bot.botInfo?.username || prev.username,
+      displayName: bot.botInfo.first_name || prev.displayName,
+      username: bot.botInfo.username || prev.username,
       lastError: null,
       startedAt: prev.startedAt || new Date().toISOString(),
     });
+  } else if (getBotState().mode !== 'webhook') {
+    const prev = getBotState();
+    setBotState({ ...prev, mode: 'webhook', status: 'running', lastError: null });
   }
   await botInstance.handleUpdate(update);
+  return { handled: true };
 }
 
 function stopTelegramBot() {
@@ -396,6 +425,7 @@ module.exports = {
   ingestTelegramMessage,
   handleEditedTelegramMessage,
   downloadAttachment,
+  retryPendingAttachments,
   reactHeartToIssues,
   sendToTelegramGroup,
   sendDocumentToTelegramGroup,

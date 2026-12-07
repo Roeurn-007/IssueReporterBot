@@ -14,7 +14,7 @@ const { ingestTelegramMessage } = require('./telegramIngestor');
  * or replaced screenshots update the existing issue in the database and dashboard.
  */
 async function handleEditedTelegramMessage(msg, options = {}) {
-  const { skipDownload = false } = options;
+  const { skipDownload = false, deferNetwork = false } = options;
   const db = getDb();
   const chatId = String(msg.chatId);
   const messageId = Number(msg.messageId);
@@ -155,8 +155,19 @@ async function handleEditedTelegramMessage(msg, options = {}) {
   }
 
   if (!skipDownload && attachmentIdsToDownload.length > 0) {
-    for (const attId of attachmentIdsToDownload) {
-      await downloadAttachment(attId);
+    const runDeferredDownloads = async () => {
+      for (const attId of attachmentIdsToDownload) {
+        await downloadAttachment(attId);
+      }
+    };
+    if (deferNetwork) {
+      setImmediate(() => {
+        runDeferredDownloads().catch((err) => {
+          console.error('[TelegramEdit] Deferred attachment download error:', err.message);
+        });
+      });
+    } else {
+      await runDeferredDownloads();
     }
   }
 

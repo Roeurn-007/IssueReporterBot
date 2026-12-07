@@ -275,12 +275,39 @@ async function sendDocumentToTelegramGroup(chatId, filePath, filename, caption =
   });
 }
 
+/**
+ * Recover any attachments left in pending/failed state (retry_count < 3) after a cold restart or timeout.
+ */
+async function retryPendingAttachments(limit = 10) {
+  if (!getActiveBotToken()) return 0;
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `SELECT id FROM issue_attachments
+       WHERE telegram_file_id IS NOT NULL
+         AND download_status IN ('pending', 'failed')
+         AND retry_count < 3
+       ORDER BY id DESC LIMIT ?`
+    )
+    .all(limit);
+
+  let recovered = 0;
+  for (const r of rows) {
+    const updated = await downloadAttachment(r.id);
+    if (updated?.download_status === 'downloaded') {
+      recovered += 1;
+    }
+  }
+  return recovered;
+}
+
 module.exports = {
   ipv4Agent,
   callTelegramApiIPv4,
   downloadUrlToBuffer,
   getTelegramFileUrlIPv4,
   downloadAttachment,
+  retryPendingAttachments,
   reactHeartToIssues,
   sendToTelegramGroup,
   sendDocumentToTelegramGroup,

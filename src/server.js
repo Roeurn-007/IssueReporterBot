@@ -8,8 +8,8 @@ const { config, ensureStorageDirs } = require('./config/env');
 const { initDatabase, closeDb } = require('./db/database');
 const { requireAuth } = require('./middleware/auth');
 const { eventBus } = require('./services/eventBus');
-const { startTelegramBot, stopTelegramBot, getBotStatus } = require('./services/telegramBot');
-const { startAutoExportScheduler, stopAutoExportScheduler } = require('./services/autoExportScheduler');
+const { startTelegramBot, stopTelegramBot, getBotStatus, retryPendingAttachments } = require('./services/telegramBot');
+const { startAutoExportScheduler, stopAutoExportScheduler, checkAndRunAutoExport } = require('./services/autoExportScheduler');
 
 const authRoutes = require('./routes/auth');
 const reportsRoutes = require('./routes/reports');
@@ -32,12 +32,31 @@ function createApp() {
   app.use(cors());
   app.use(express.json({ limit: '5mb' }));
 
+  let lastHealthMaintenanceMs = 0;
+
   app.get('/api/health', (req, res) => {
+    const bot = getBotStatus();
     res.json({
       ok: true,
-      bot: getBotStatus(),
+      bot,
+      uptimeSeconds: Math.floor(process.uptime()),
       timestamp: new Date().toISOString(),
     });
+
+    const nowMs = Date.now();
+    if (nowMs - lastHealthMaintenanceMs >= 30000) {
+      lastHealthMaintenanceMs = nowMs;
+      checkAndRunAutoExport().catch((err) => {
+        console.error('[Health] Auto-export catch-up error:', err.message);
+      });
+      if (bot.status === 'error' && bot.tokenConfigured) {
+        startTelegramBot().catch((err) => {
+          console.error('[Health] Bot reconnect error:', err.message);
+        });
+      } else if (bot.status === 'running' && bot.tokenConfigured) {
+        retryPendingAttachments(5).catch(() => {});
+      }
+    }
   });
 
   app.get('/api/events', requireAuth, (req, res) => {
@@ -96,6 +115,12 @@ if (require.main === module) {
     const botStatus = await startTelegramBot();
     console.log(`Telegram Bot status: ${botStatus.status}${botStatus.username ? ` (@${botStatus.username})` : ''}`);
     startAutoExportScheduler();
+    if (botStatus.tokenConfigured) {
+      retryPendingAttachments(10).catch(() => {});
+    }
+    checkAndRunAutoExport().catch((err) => {
+      console.error('[Startup] Auto-export catch-up error:', err.message);
+    });
   });
 
   const shutdown = () => {

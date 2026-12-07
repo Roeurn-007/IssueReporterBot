@@ -71,7 +71,7 @@ function logIgnoredMessage(msg, chatId, groupRow, reason) {
  * Core ingestion pipeline for any normalized Telegram message (live, forwarded, or simulated in tests).
  */
 async function ingestTelegramMessage(msg, options = {}) {
-  const { skipAuthGroupCheck = false, skipDownload = false } = options;
+  const { skipAuthGroupCheck = false, skipDownload = false, deferNetwork = false } = options;
   const db = getDb();
   const tz = getTimezone();
 
@@ -425,25 +425,37 @@ async function ingestTelegramMessage(msg, options = {}) {
     };
   });
 
-  if (!skipDownload && attachmentIdsToDownload.length > 0) {
-    for (const attId of attachmentIdsToDownload) {
-      await downloadAttachment(attId);
+  const runPostSaveNetwork = async () => {
+    if (!skipDownload && attachmentIdsToDownload.length > 0) {
+      for (const attId of attachmentIdsToDownload) {
+        await downloadAttachment(attId);
+      }
     }
-  }
 
-  const reactMode = getSetting('react_on_collect', 'on_approve');
-  if (reactMode === 'on_collect' && getActiveBotToken() && result.issueId && result.action !== 'attached_media') {
-    try {
-      await callTelegramApiIPv4('setMessageReaction', {
-        json: {
-          chat_id: String(chatId),
-          message_id: Number(messageId),
-          reaction: [{ type: 'emoji', emoji: '❤️' }],
-        },
-      });
-    } catch {
-      // Ignore if group disables reactions
+    const reactMode = getSetting('react_on_collect', 'on_approve');
+    if (reactMode === 'on_collect' && getActiveBotToken() && result.issueId && result.action !== 'attached_media') {
+      try {
+        await callTelegramApiIPv4('setMessageReaction', {
+          json: {
+            chat_id: String(chatId),
+            message_id: Number(messageId),
+            reaction: [{ type: 'emoji', emoji: '❤️' }],
+          },
+        });
+      } catch {
+        // Ignore if group disables reactions
+      }
     }
+  };
+
+  if (deferNetwork) {
+    setImmediate(() => {
+      runPostSaveNetwork().catch((err) => {
+        console.error('[TelegramIngestor] Deferred post-save work failed:', err.message);
+      });
+    });
+  } else {
+    await runPostSaveNetwork();
   }
 
   emitDashboardEvent('issue_ingested', {

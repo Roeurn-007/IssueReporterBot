@@ -259,16 +259,29 @@ function seedDefaults(db, config) {
     upsertSetting.run(k, v);
   }
 
-  // Optionally authorize a default Telegram group from .env
+  // Optionally authorize one or more comma-separated Telegram group IDs from .env
   if (
     config.telegramAuthorizedGroupId &&
     config.telegramAuthorizedGroupId !== 'xxx' &&
     config.telegramAuthorizedGroupId !== '-100xxxxxxxxxx'
   ) {
-    db.prepare(
+    const groupIds = String(config.telegramAuthorizedGroupId)
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => s && s !== 'xxx' && s !== '-100xxxxxxxxxx');
+    const groupNames = String(config.telegramAuthorizedGroupName || 'ERP Support')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    const insertGroup = db.prepare(
       `INSERT OR IGNORE INTO telegram_groups (chat_id, title, group_type, is_enabled, connection_status)
        VALUES (?, ?, 'supergroup', 1, 'authorized')`
-    ).run(config.telegramAuthorizedGroupId, config.telegramAuthorizedGroupName || 'ERP Support');
+    );
+    groupIds.forEach((gid, idx) => {
+      const title = groupNames[idx] || groupNames[0] || `Group ${gid}`;
+      insertGroup.run(gid, title);
+    });
   }
 }
 
