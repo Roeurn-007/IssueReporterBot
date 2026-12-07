@@ -18,25 +18,27 @@ const form = ref({});
 const error = ref('');
 const successMsg = ref('');
 
-async function loadIssue() {
+async function loadIssue({ preserveForm = false } = {}) {
   if (!props.issueId) return;
   loading.value = true;
   error.value = '';
   try {
     const data = await apiFetch(`/issues/${props.issueId}`);
     issue.value = data.issue;
-    form.value = {
-      title: data.issue.title || '',
-      group_name: data.issue.group_name || '',
-      reported_by: data.issue.reported_by || '',
-      request_date: data.issue.request_date || '',
-      request_time: data.issue.request_time || '',
-      reason: data.issue.reason || '',
-      status: data.issue.status || 'New',
-      fix_description: data.issue.fix_description || '',
-      fixed_date: data.issue.fixed_date || '',
-      fixed_time: data.issue.fixed_time || '',
-    };
+    if (!preserveForm) {
+      form.value = {
+        title: data.issue.title || '',
+        group_name: data.issue.group_name || '',
+        reported_by: data.issue.reported_by || '',
+        request_date: data.issue.request_date || '',
+        request_time: data.issue.request_time || '',
+        reason: data.issue.reason || '',
+        status: data.issue.status || 'New',
+        fix_description: data.issue.fix_description || '',
+        fixed_date: data.issue.fixed_date || '',
+        fixed_time: data.issue.fixed_time || '',
+      };
+    }
   } catch (err) {
     error.value = err.message;
   } finally {
@@ -63,9 +65,8 @@ async function saveChanges() {
       method: 'PATCH',
       body: JSON.stringify(form.value),
     });
-    await loadIssue();
-    successMsg.value = 'Changes saved.';
     emit('updated');
+    emit('close');
   } catch (err) {
     error.value = err.message;
   } finally {
@@ -82,9 +83,8 @@ async function setReview(reviewStatus) {
       method: 'POST',
       body: JSON.stringify({ reviewStatus }),
     });
-    await loadIssue();
-    successMsg.value = reviewStatus === 'Approved' ? 'Approved!' : `Marked as ${reviewStatus}.`;
     emit('updated');
+    emit('close');
   } catch (err) {
     error.value = err.message;
   } finally {
@@ -95,7 +95,7 @@ async function setReview(reviewStatus) {
 async function retryAttachment(attId) {
   try {
     await apiFetch(`/issues/attachments/${attId}/retry`, { method: 'POST' });
-    await loadIssue();
+    await loadIssue({ preserveForm: true });
   } catch (err) {
     error.value = err.message;
   }
@@ -117,7 +117,7 @@ async function uploadImage(e, replaceAttachmentId = null) {
       method: 'POST',
       body: fd,
     });
-    await loadIssue();
+    await loadIssue({ preserveForm: true });
     successMsg.value = replaceAttachmentId ? 'Screenshot replaced.' : 'Screenshot uploaded.';
     emit('updated');
   } catch (err) {
@@ -133,7 +133,7 @@ async function deleteAttachment(attId) {
   error.value = '';
   try {
     await apiFetch(`/issues/${props.issueId}/attachments/${attId}`, { method: 'DELETE' });
-    await loadIssue();
+    await loadIssue({ preserveForm: true });
     successMsg.value = 'Screenshot removed.';
     emit('updated');
   } catch (err) {
