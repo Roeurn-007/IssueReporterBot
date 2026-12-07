@@ -120,7 +120,7 @@ function evaluateIngestionPolicy(db, msg, skipAuthGroupCheck) {
 /**
  * Determine if an incoming message attaches to an existing issue (album, reply, SO ref, or single open issue).
  */
-function resolveTargetIssue(tx, { msg, chatId, reportingDate, extracted }) {
+function resolveTargetIssue(tx, { msg, chatId, reportingDate, extracted, zoned }) {
   let targetIssueId = null;
   let messageRole = 'issue';
   let needsLinkReview = 0;
@@ -147,6 +147,25 @@ function resolveTargetIssue(tx, { msg, chatId, reportingDate, extracted }) {
       .get(chatId, Number(msg.replyToMessageId));
     if (parentMsg) {
       return { targetIssueId: parentMsg.issue_id, messageRole: 'update', needsLinkReview: 0 };
+    }
+  }
+
+  // Attach immediate captionless screenshot dropped within 90s by the same sender to their just-created issue
+  const hasText = Boolean((msg.text || msg.caption || '').trim());
+  const hasPhotos = Array.isArray(msg.photos) && msg.photos.length > 0;
+  if (!hasText && hasPhotos && !msg.mediaGroupId && !msg.replyToMessageId && msg.senderId && zoned?.isoUtc) {
+    const recentMsg = tx
+      .prepare(
+        `SELECT issue_id, sender_id, original_date_utc FROM telegram_messages
+         WHERE chat_id = ? AND reporting_date = ? AND issue_id IS NOT NULL AND message_role IN ('issue', 'media')
+         ORDER BY id DESC LIMIT 1`
+      )
+      .get(chatId, reportingDate);
+    if (recentMsg && recentMsg.sender_id && String(recentMsg.sender_id) === String(msg.senderId)) {
+      const gapMs = Math.abs(new Date(zoned.isoUtc).getTime() - new Date(recentMsg.original_date_utc).getTime());
+      if (Number.isFinite(gapMs) && gapMs <= 90 * 1000) {
+        return { targetIssueId: recentMsg.issue_id, messageRole: 'media', needsLinkReview: 0 };
+      }
     }
   }
 

@@ -1017,4 +1017,102 @@ test('Phase 13 Complete Daily Workflow (Tests 1-8)', async (t) => {
     const manIssue = await api(`/api/issues/${manBody.result.issueId}`);
     assert.equal(manIssue.data.issue.attachments.length, 2);
   });
+
+  await t.test('Test 22: Dropped Telegram Multi-Image Album Race Safety, Immediate Follow-Up Image & Word/PDF Stacking', async () => {
+    const wedEpoch = Math.floor(Date.parse('2026-12-09T03:00:00Z') / 1000);
+    const imgPath = path.join(process.env.SCREENSHOTS_DIR, 'drop_multi.png');
+    fs.writeFileSync(imgPath, SAMPLE_PNG);
+
+    // 1. Concurrent Promise.all arrival of 3 Telegram album updates (simulates simultaneous webhooks)
+    const [r1, r2, r3] = await Promise.all([
+      ingestTelegramMessage(
+        {
+          chatId: '-100111',
+          groupTitle: 'ERP Sales Support',
+          mediaGroupId: 'drop_album_3',
+          messageId: 2201,
+          senderId: '950',
+          senderName: 'Sovann',
+          text: 'Inventory Costing Team, Sovann, 10:00AM,\n\nBatch album screenshot drop.\n\nNot yet fix',
+          date: wedEpoch,
+          photos: [{ localPath: imgPath, fileUniqueId: 'da_1', fileName: 'drop_1.png', mimeType: 'image/png', fileSize: SAMPLE_PNG.length }],
+        },
+        { skipDownload: true }
+      ),
+      ingestTelegramMessage(
+        {
+          chatId: '-100111',
+          groupTitle: 'ERP Sales Support',
+          mediaGroupId: 'drop_album_3',
+          messageId: 2202,
+          senderId: '950',
+          senderName: 'Sovann',
+          text: '',
+          date: wedEpoch,
+          photos: [{ localPath: imgPath, fileUniqueId: 'da_2', fileName: 'drop_2.png', mimeType: 'image/png', fileSize: SAMPLE_PNG.length }],
+        },
+        { skipDownload: true }
+      ),
+      ingestTelegramMessage(
+        {
+          chatId: '-100111',
+          groupTitle: 'ERP Sales Support',
+          mediaGroupId: 'drop_album_3',
+          messageId: 2203,
+          senderId: '950',
+          senderName: 'Sovann',
+          text: '',
+          date: wedEpoch,
+          photos: [{ localPath: imgPath, fileUniqueId: 'da_3', fileName: 'drop_3.png', mimeType: 'image/png', fileSize: SAMPLE_PNG.length }],
+        },
+        { skipDownload: true }
+      ),
+    ]);
+
+    assert.equal(r1.action, 'created');
+    assert.equal(r2.action, 'attached_media');
+    assert.equal(r3.action, 'attached_media');
+    assert.equal(r2.issueId, r1.issueId);
+    assert.equal(r3.issueId, r1.issueId);
+
+    // 2. Captionless 4th screenshot dropped 20s later by same sender without album ID merges automatically
+    const r4 = await ingestTelegramMessage(
+      {
+        chatId: '-100111',
+        groupTitle: 'ERP Sales Support',
+        messageId: 2204,
+        senderId: '950',
+        senderName: 'Sovann',
+        text: '',
+        date: wedEpoch + 20,
+        photos: [{ localPath: imgPath, fileUniqueId: 'da_4', fileName: 'drop_4.png', mimeType: 'image/png', fileSize: SAMPLE_PNG.length }],
+      },
+      { skipDownload: true }
+    );
+    assert.equal(r4.action, 'attached_media');
+    assert.equal(r4.issueId, r1.issueId);
+
+    const wedDay = await api('/api/reports/2026-12-09');
+    assert.equal(wedDay.data.issues.length, 1);
+    assert.equal(wedDay.data.issues[0].attachments.length, 4);
+
+    // 3. Export Preview, Word (.docx table_only), and PDF (.pdf) all handle 4 stacked images cleanly
+    const previewRes = await api('/api/reports/2026-12-09/export/preview?includePending=true');
+    assert.equal(previewRes.status, 200);
+    assert.equal(previewRes.data.issues[0].attachments.length, 4);
+
+    const wordRes = await api('/api/reports/2026-12-09/export/word', {
+      method: 'POST',
+      body: JSON.stringify({ includePendingReview: true, includeScreenshots: false }),
+    });
+    assert.equal(wordRes.status, 201);
+    assert.ok(fs.existsSync(wordRes.data.exportRecord.file_path));
+
+    const pdfRes = await api('/api/reports/2026-12-09/export/pdf', {
+      method: 'POST',
+      body: JSON.stringify({ includePendingReview: true }),
+    });
+    assert.equal(pdfRes.status, 201);
+    assert.ok(fs.existsSync(pdfRes.data.exportRecord.file_path));
+  });
 });

@@ -34,6 +34,12 @@ const upload = multer({
 });
 
 const router = express.Router();
+let manualMessageSeq = 0;
+
+function nextManualMessageId() {
+  manualMessageSeq = (manualMessageSeq + 1) % 100;
+  return Date.now() * 100 + manualMessageSeq;
+}
 
 // Public Telegram Webhook endpoint verified via X-Telegram-Bot-Api-Secret-Token
 router.post('/webhook', async (req, res) => {
@@ -170,7 +176,7 @@ router.post('/ingest-manual', manualUpload, async (req, res) => {
     ];
 
     const sendToGroup = payload.sendToTelegram === true || payload.sendToTelegram === 'true';
-    let messageId = payload.messageId ? Number(payload.messageId) : Math.floor(Date.now() / 1000);
+    let messageId = payload.messageId ? Number(payload.messageId) : nextManualMessageId();
     let sentToTelegram = false;
 
     if (sendToGroup) {

@@ -55,10 +55,29 @@ function buildResolvedIssueFields({
   };
 }
 
+const chatIngestionQueues = new Map();
+
+function enqueueByChat(chatId, taskFn) {
+  const key = String(chatId || 'default');
+  const prev = chatIngestionQueues.get(key) || Promise.resolve();
+  const next = prev.catch(() => {}).then(taskFn);
+  const tracked = next.finally(() => {
+    if (chatIngestionQueues.get(key) === tracked) {
+      chatIngestionQueues.delete(key);
+    }
+  });
+  chatIngestionQueues.set(key, tracked);
+  return next;
+}
+
 /**
  * Core ingestion pipeline for any normalized Telegram message (live, forwarded, or simulated in tests).
  */
 async function ingestTelegramMessage(msg, options = {}) {
+  return enqueueByChat(msg?.chatId, () => ingestTelegramMessageInternal(msg, options));
+}
+
+async function ingestTelegramMessageInternal(msg, options = {}) {
   const { skipAuthGroupCheck = false, skipDownload = false, deferNetwork = false } = options;
   const db = getDb();
 
@@ -112,6 +131,7 @@ async function ingestTelegramMessage(msg, options = {}) {
       chatId,
       reportingDate,
       extracted,
+      zoned,
     });
 
     let targetIssueId = resolvedId;

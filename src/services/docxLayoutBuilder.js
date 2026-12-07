@@ -122,33 +122,40 @@ function buildIssueDataRows(issues) {
         }
 
         if (col.key === 'issue_cell') {
-          const firstAtt = (issue.attachments || []).find(
+          const validAtts = (issue.attachments || []).filter(
             (a) => a.file_path && fs.existsSync(a.file_path)
           );
-          if (firstAtt) {
-            try {
-              const imgBuf = fs.readFileSync(firstAtt.file_path);
+          if (validAtts.length > 0) {
+            const imgHeight = validAtts.length > 1 ? 120 : 158;
+            const imgParagraphs = [];
+            for (let attIdx = 0; attIdx < validAtts.length; attIdx += 1) {
+              try {
+                const imgBuf = fs.readFileSync(validAtts[attIdx].file_path);
+                imgParagraphs.push(
+                  new Paragraph({
+                    alignment: AlignmentType.CENTER,
+                    spacing: { before: attIdx === 0 ? 0 : 40, after: 0 },
+                    children: [
+                      new ImageRun({
+                        data: imgBuf,
+                        transformation: { width: 250, height: imgHeight },
+                      }),
+                    ],
+                  })
+                );
+              } catch {
+                // skip unreadable image file
+              }
+            }
+            if (imgParagraphs.length > 0) {
               return new TableCell({
                 width: { size: col.widthPct, type: WidthType.PERCENTAGE },
                 verticalAlign: VerticalAlign.CENTER,
                 shading: { fill, type: ShadingType.CLEAR, color: 'auto' },
                 borders: makeCellBorders(),
                 margins: { top: 20, bottom: 20, left: 20, right: 20 },
-                children: [
-                  new Paragraph({
-                    alignment: AlignmentType.CENTER,
-                    spacing: { before: 0, after: 0 },
-                    children: [
-                      new ImageRun({
-                        data: imgBuf,
-                        transformation: { width: 250, height: 158 },
-                      }),
-                    ],
-                  }),
-                ],
+                children: imgParagraphs,
               });
-            } catch {
-              // fallback to title below
             }
           }
           return new TableCell({

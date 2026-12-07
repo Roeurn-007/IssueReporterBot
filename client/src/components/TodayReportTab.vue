@@ -203,6 +203,10 @@ function deleteExport(exp) {
   });
 }
 
+function downloadedAttachments(issue) {
+  return (issue.attachments || []).filter((a) => a.download_status === 'downloaded');
+}
+
 function statusBadgeClass(status) {
   if (status === 'Fixed' || status === 'Closed') return 'bg-emerald-100 text-emerald-800';
   if (status === 'In Progress') return 'bg-blue-100 text-blue-800';
@@ -306,12 +310,20 @@ function statusBadgeClass(status) {
             <td class="whitespace-nowrap px-4 py-3 text-center font-semibold text-slate-600">{{ idx + 1 }}</td>
             <td class="max-w-sm px-4 py-3">
               <div class="flex items-center gap-3">
-                <img
-                  v-if="issue.attachments && issue.attachments.length > 0 && issue.attachments[0].download_status === 'downloaded'"
-                  :src="getAuthFileUrl(`/issues/attachments/${issue.attachments[0].id}/file`)"
-                  alt="Screenshot"
-                  class="h-12 w-16 shrink-0 rounded border border-slate-200 bg-slate-50 object-cover"
-                />
+                <div v-if="downloadedAttachments(issue).length > 0" class="relative shrink-0">
+                  <img
+                    :src="getAuthFileUrl(`/issues/attachments/${downloadedAttachments(issue)[0].id}/file`)"
+                    :title="`${downloadedAttachments(issue).length} screenshot(s) attached`"
+                    alt="Screenshot"
+                    class="h-12 w-16 rounded border border-slate-200 bg-slate-50 object-cover"
+                  />
+                  <span
+                    v-if="downloadedAttachments(issue).length > 1"
+                    class="absolute -bottom-1 -right-1 rounded-full bg-slate-900/90 px-1.5 py-0.5 text-[10px] font-bold text-white shadow"
+                  >
+                    +{{ downloadedAttachments(issue).length - 1 }}
+                  </span>
+                </div>
                 <div class="min-w-0">
                   <div class="truncate font-medium text-slate-900">{{ issue.title }}</div>
                   <div class="truncate text-xs text-slate-500">{{ issue.reason }}</div>

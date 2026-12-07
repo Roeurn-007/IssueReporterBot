@@ -115,13 +115,14 @@ async function generatePdfReport(reportingDate, options = {}) {
         .text('No issues recorded for this reporting date.', startX + 8, y + 9);
     } else {
       issues.forEach((issue, idx) => {
-        const firstAtt = (issue.attachments || []).find(
+        const validAtts = (issue.attachments || []).filter(
           (a) => a.file_path && fs.existsSync(a.file_path)
         );
 
         doc.font('Helvetica').fontSize(8.5);
         const reasonHeight = doc.heightOfString(issue.reason || '', { width: 162 });
-        const imgHeight = firstAtt ? 105 : 24;
+        const perImgH = validAtts.length > 1 ? 78 : 105;
+        const imgHeight = validAtts.length > 0 ? validAtts.length * (perImgH + 4) - 4 : 24;
         const rowH = Math.max(imgHeight + 6, reasonHeight + 12, 34);
 
         // Page break if row doesn't fit
@@ -143,14 +144,21 @@ async function generatePdfReport(reportingDate, options = {}) {
               .fillColor('#1E293B')
               .text(String(idx + 1), x + 2, y + rowH / 2 - 5, { width: col.width - 4, align: 'center' });
           } else if (col.key === 'issue_cell') {
-            if (firstAtt) {
-              try {
-                doc.image(firstAtt.file_path, x + 3, y + 3, {
-                  fit: [col.width - 6, rowH - 6],
-                  align: 'center',
-                  valign: 'center',
-                });
-              } catch {
+            if (validAtts.length > 0) {
+              let drawnAny = false;
+              validAtts.forEach((att, attIdx) => {
+                try {
+                  doc.image(att.file_path, x + 3, y + 3 + attIdx * (perImgH + 4), {
+                    fit: [col.width - 6, perImgH],
+                    align: 'center',
+                    valign: 'center',
+                  });
+                  drawnAny = true;
+                } catch {
+                  // skip unreadable image file
+                }
+              });
+              if (!drawnAny) {
                 doc
                   .font('Helvetica-Bold')
                   .fontSize(8.5)
