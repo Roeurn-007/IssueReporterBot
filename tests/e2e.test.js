@@ -17,7 +17,14 @@ process.env.TELEGRAM_BOT_TOKEN = '';
 
 const { createApp } = require('../src/server');
 const { closeDb } = require('../src/db/database');
-const { ingestTelegramMessage, handleEditedTelegramMessage, getBotStatus } = require('../src/services/telegramBot');
+const {
+  ingestTelegramMessage,
+  handleEditedTelegramMessage,
+  getBotStatus,
+  getWebhookSecret,
+  normalizeTelegrafMessage,
+  stopTelegramBot,
+} = require('../src/services/telegramBot');
 const { getIssuesForExport } = require('../src/services/docxExporter');
 const { checkAndRunAutoExport } = require('../src/services/autoExportScheduler');
 const { setSetting } = require('../src/services/dailyReportService');
@@ -678,5 +685,141 @@ test('Phase 13 Complete Daily Workflow (Tests 1-8)', async (t) => {
     const afterWebReplace = await api(`/api/issues/${satBackRes.issueId}`);
     assert.equal(afterWebReplace.data.issue.attachments.length, 1);
     assert.equal(afterWebReplace.data.issue.attachments[0].id, oldAttId);
+  });
+
+  await t.test('Test 18: Webhook Secret & Delivery, Album Follow-up Caption, Uncompressed Image Doc & Group Migration', async () => {
+    const imgPath = path.join(process.env.SCREENSHOTS_DIR, 'album_photo.png');
+    fs.writeFileSync(imgPath, SAMPLE_PNG);
+    const mondayEpoch = Math.floor(Date.parse('2026-12-07T03:00:00Z') / 1000);
+
+    // 1. Album upload where photo #1 has no caption and photo #2 carries the structured caption
+    const albumRes1 = await ingestTelegramMessage(
+      {
+        chatId: '-100111',
+        groupTitle: 'ERP Sales Support',
+        mediaGroupId: 'album_99',
+        messageId: 1801,
+        senderId: '801',
+        senderName: 'Bora',
+        text: '',
+        date: mondayEpoch,
+        photos: [{ localPath: imgPath, fileUniqueId: 'alb_1', fileName: 'album_1.png', mimeType: 'image/png', fileSize: SAMPLE_PNG.length }],
+      },
+      { skipDownload: true }
+    );
+    assert.equal(albumRes1.action, 'created');
+
+    const albumRes2 = await ingestTelegramMessage(
+      {
+        chatId: '-100111',
+        groupTitle: 'ERP Sales Support',
+        mediaGroupId: 'album_99',
+        messageId: 1802,
+        senderId: '801',
+        senderName: 'Bora',
+        text: 'Ford Cashier, Bora, 10:15AM,\n\nPOS invoice locked.\n\nNot yet fix',
+        date: mondayEpoch + 1,
+        photos: [{ localPath: imgPath, fileUniqueId: 'alb_2', fileName: 'album_2.png', mimeType: 'image/png', fileSize: SAMPLE_PNG.length }],
+      },
+      { skipDownload: true }
+    );
+    assert.equal(albumRes2.action, 'attached_media');
+    assert.equal(albumRes2.issueId, albumRes1.issueId);
+
+    const albumIssue = await api(`/api/issues/${albumRes1.issueId}`);
+    assert.equal(albumIssue.data.issue.group_name, 'Ford Cashier');
+    assert.equal(albumIssue.data.issue.reported_by, 'Bora');
+    assert.equal(albumIssue.data.issue.reason, 'POS invoice locked.');
+    assert.equal(albumIssue.data.issue.status, 'Pending');
+    assert.equal(albumIssue.data.issue.attachments.length, 2);
+
+    // 2. Uncompressed PNG sent as Telegram document with generic octet-stream mime + anonymous sender_chat
+    const normalizedDoc = normalizeTelegrafMessage({
+      chat: { id: -100111, title: 'ERP Sales Support' },
+      message: {
+        message_id: 1803,
+        date: mondayEpoch + 10,
+        sender_chat: { id: -100111, title: 'ERP Support Admin' },
+        caption: 'Ticket screenshot as document',
+        document: {
+          file_id: 'doc_file_id',
+          file_unique_id: 'doc_uniq_1',
+          file_name: 'Capture.PNG',
+          mime_type: 'application/octet-stream',
+          file_size: 1234,
+        },
+      },
+    });
+    assert.equal(normalizedDoc.photos.length, 1);
+    assert.equal(normalizedDoc.senderName, 'ERP Support Admin');
+
+    // 3. Supergroup migration transparently re-authorizes migrated group chatId
+    const oldGrpRes = await api('/api/telegram/groups', {
+      method: 'POST',
+      body: JSON.stringify({ chatId: '-555444', title: 'Finance Team', groupType: 'group' }),
+    });
+    assert.equal(oldGrpRes.status, 201);
+
+    await api('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify({ require_image_for_issue: 'false', react_on_collect: 'on_approve', collection_days: 'everyday' }),
+    });
+
+    const migratedRes = await ingestTelegramMessage(
+      {
+        chatId: '-100555444',
+        migrateFromChatId: '-555444',
+        groupTitle: 'Finance Team',
+        messageId: 1804,
+        senderName: 'Malis',
+        text: 'Supergroup migrated issue report',
+        date: mondayEpoch + 20,
+      },
+      { skipDownload: true }
+    );
+    assert.equal(migratedRes.action, 'created');
+
+    // 4. Webhook secret check + live update delivery + status recentEvents
+    setSetting('telegram_bot_token', '99999999:OFFLINE_TEST_TOKEN');
+    const badWebhook = await fetch(`${baseUrl}/api/telegram/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-telegram-bot-api-secret-token': 'wrong-secret' },
+      body: JSON.stringify({ update_id: 1 }),
+    });
+    assert.equal(badWebhook.status, 401);
+
+    const secret = getWebhookSecret('99999999:OFFLINE_TEST_TOKEN');
+    const goodWebhook = await fetch(`${baseUrl}/api/telegram/webhook`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-telegram-bot-api-secret-token': secret,
+      },
+      body: JSON.stringify({
+        update_id: 777001,
+        message: {
+          message_id: 1805,
+          date: mondayEpoch + 30,
+          chat: { id: -100111, type: 'supergroup', title: 'ERP Sales Support' },
+          from: { id: 99, first_name: 'Vanna', username: 'vanna_erp' },
+          text: 'Webhook test issue collected live',
+        },
+      }),
+    });
+    assert.equal(goodWebhook.status, 200);
+    const webhookJson = await goodWebhook.json();
+    assert.equal(webhookJson.ok, true);
+
+    const statusRes = await api('/api/telegram/status');
+    assert.equal(statusRes.status, 200);
+    assert.ok(Array.isArray(statusRes.data.bot.recentEvents));
+    assert.ok(statusRes.data.bot.recentEvents.some((e) => e.textPreview.includes('Webhook test issue')));
+
+    // Clean up fake test token so reconnect resets back to standby cleanly
+    setSetting('telegram_bot_token', '');
+    stopTelegramBot();
+    const recRes = await api('/api/telegram/reconnect', { method: 'POST' });
+    assert.equal(recRes.status, 200);
+    assert.equal(recRes.data.bot.status, 'standby');
   });
 });

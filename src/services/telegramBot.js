@@ -19,8 +19,16 @@ const { emitDashboardEvent } = require('./eventBus');
 const ipv4Agent = new https.Agent({ family: 4, keepAlive: true });
 
 let botInstance = null;
+let botInitPromise = null;
+let pollingRetryTimer = null;
+let pollingRetryCount = 0;
+let manualStopRequested = false;
+const recentBotEvents = [];
+
 let botState = {
   status: 'standby', // 'standby' | 'running' | 'error'
+  mode: null, // 'webhook' | 'polling' | null
+  webhookUrl: null,
   displayName: null,
   username: null,
   hasAvatar: false,
@@ -34,10 +42,61 @@ function getActiveBotToken() {
   return (dbToken || config.telegramBotToken || '').trim();
 }
 
+function getWebhookBaseUrl() {
+  if (process.env.TELEGRAM_USE_POLLING === 'true' || config.telegramUsePolling) {
+    return '';
+  }
+  const explicit = (process.env.TELEGRAM_WEBHOOK_URL || config.telegramWebhookUrl || '').trim().replace(/\/+$/, '');
+  if (/^https:\/\//i.test(explicit)) {
+    return explicit;
+  }
+  const isProd = (process.env.NODE_ENV || config.nodeEnv) === 'production';
+  const renderUrl = (process.env.RENDER_EXTERNAL_URL || '').trim().replace(/\/+$/, '');
+  if (isProd && /^https:\/\//i.test(renderUrl)) {
+    return renderUrl;
+  }
+  return '';
+}
+
+function getWebhookSecret(token = getActiveBotToken()) {
+  if (!token) return '';
+  return crypto
+    .createHmac('sha256', config.appSecret || 'telegram-webhook-secret')
+    .update(String(token))
+    .digest('base64url')
+    .slice(0, 48);
+}
+
+function verifyWebhookSecret(providedSecret) {
+  const expected = getWebhookSecret();
+  if (!expected || typeof providedSecret !== 'string' || !providedSecret) {
+    return false;
+  }
+  const a = Buffer.from(providedSecret, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function recordBotEvent(entry) {
+  const item = {
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    timestamp: new Date().toISOString(),
+    ...entry,
+  };
+  recentBotEvents.unshift(item);
+  if (recentBotEvents.length > 25) {
+    recentBotEvents.length = 25;
+  }
+  emitDashboardEvent('bot_activity', item);
+  return item;
+}
+
 function getBotStatus() {
   return {
     ...botState,
     tokenConfigured: Boolean(getActiveBotToken()),
+    recentEvents: recentBotEvents.slice(0, 15),
   };
 }
 
@@ -263,11 +322,22 @@ async function ingestTelegramMessage(msg, options = {}) {
 
   const collectionEnabled = getSetting('collection_enabled', 'true') === 'true';
   if (!collectionEnabled && !skipAuthGroupCheck) {
+    recordBotEvent({
+      chatId: String(msg.chatId),
+      groupTitle: msg.groupTitle || String(msg.chatId),
+      senderName: msg.senderName || msg.senderUsername || 'Unknown',
+      hasPhoto: Array.isArray(msg.photos) && msg.photos.length > 0,
+      textPreview: (msg.text || msg.caption || '').slice(0, 80),
+      outcome: 'ignored',
+      reason: 'collection_disabled',
+    });
     return { ignored: true, reason: 'collection_disabled' };
   }
 
   const chatId = String(msg.chatId);
   const messageId = Number(msg.messageId);
+  const textRaw = (msg.text || msg.caption || '').trim();
+  const hasPhotosFlag = Array.isArray(msg.photos) && msg.photos.length > 0;
 
   // Check duplicate message
   const existingMsg = db
@@ -277,10 +347,31 @@ async function ingestTelegramMessage(msg, options = {}) {
     return { duplicate: true, messageDbId: existingMsg.id, issueId: existingMsg.issue_id };
   }
 
+  // Handle supergroup migration transparently if Telegram migrated this chat ID
+  if (msg.migrateFromChatId) {
+    const oldChatId = String(msg.migrateFromChatId);
+    const oldGroup = db.prepare('SELECT * FROM telegram_groups WHERE chat_id = ?').get(oldChatId);
+    const newGroup = db.prepare('SELECT * FROM telegram_groups WHERE chat_id = ?').get(chatId);
+    if (oldGroup && !newGroup) {
+      db.prepare(
+        `UPDATE telegram_groups SET chat_id = ?, group_type = 'supergroup', updated_at = datetime('now') WHERE id = ?`
+      ).run(chatId, oldGroup.id);
+    }
+  }
+
   // Check authorized group (unless manual forward / test bypass)
   let groupRow = db.prepare('SELECT * FROM telegram_groups WHERE chat_id = ?').get(chatId);
   if (!skipAuthGroupCheck) {
     if (!groupRow || !groupRow.is_enabled) {
+      recordBotEvent({
+        chatId,
+        groupTitle: msg.groupTitle || groupRow?.title || `Chat ${chatId}`,
+        senderName: msg.senderName || msg.senderUsername || 'Unknown',
+        hasPhoto: hasPhotosFlag,
+        textPreview: textRaw.slice(0, 80),
+        outcome: 'ignored',
+        reason: 'unauthorized_or_disabled_group',
+      });
       return { ignored: true, reason: 'unauthorized_or_disabled_group' };
     }
   }
@@ -299,9 +390,27 @@ async function ingestTelegramMessage(msg, options = {}) {
     const dayOfWeek = new Date(Date.UTC(y, m - 1, d)).getUTCDay(); // 0=Sun, 6=Sat
     const isWeekend = dayOfWeek === 0 || dayOfWeek === 6;
     if (collectionDays === 'mon_fri' && isWeekend) {
+      recordBotEvent({
+        chatId,
+        groupTitle: msg.groupTitle || groupRow?.title || `Chat ${chatId}`,
+        senderName: msg.senderName || msg.senderUsername || 'Unknown',
+        hasPhoto: hasPhotosFlag,
+        textPreview: textRaw.slice(0, 80),
+        outcome: 'ignored',
+        reason: 'outside_working_days',
+      });
       return { ignored: true, reason: 'outside_working_days', collectionDays };
     }
     if (collectionDays === 'sat_sun' && !isWeekend) {
+      recordBotEvent({
+        chatId,
+        groupTitle: msg.groupTitle || groupRow?.title || `Chat ${chatId}`,
+        senderName: msg.senderName || msg.senderUsername || 'Unknown',
+        hasPhoto: hasPhotosFlag,
+        textPreview: textRaw.slice(0, 80),
+        outcome: 'ignored',
+        reason: 'outside_working_days',
+      });
       return { ignored: true, reason: 'outside_working_days', collectionDays };
     }
   }
@@ -311,13 +420,22 @@ async function ingestTelegramMessage(msg, options = {}) {
   if (!skipAuthGroupCheck && collectionEndTime && collectionEndTime !== '23:59' && collectionEndTime !== '24:00') {
     const msgHHMM = zoned.time24.slice(0, 5);
     if (msgHHMM > collectionEndTime) {
+      recordBotEvent({
+        chatId,
+        groupTitle: msg.groupTitle || groupRow?.title || `Chat ${chatId}`,
+        senderName: msg.senderName || msg.senderUsername || 'Unknown',
+        hasPhoto: hasPhotosFlag,
+        textPreview: textRaw.slice(0, 80),
+        outcome: 'ignored',
+        reason: 'after_collection_end_time',
+      });
       return { ignored: true, reason: 'after_collection_end_time', collectionEndTime };
     }
   }
 
   // If require_image_for_issue is enabled, ignore standalone text-only chat messages (allow replies to existing issues)
   const requireImage = getSetting('require_image_for_issue', 'true') === 'true';
-  const hasPhotos = Array.isArray(msg.photos) && msg.photos.length > 0;
+  const hasPhotos = hasPhotosFlag;
   if (!skipAuthGroupCheck && requireImage && !hasPhotos) {
     let isReplyToExistingIssue = false;
     if (msg.replyToMessageId) {
@@ -327,6 +445,15 @@ async function ingestTelegramMessage(msg, options = {}) {
       isReplyToExistingIssue = Boolean(parentMsg);
     }
     if (!isReplyToExistingIssue) {
+      recordBotEvent({
+        chatId,
+        groupTitle: msg.groupTitle || groupRow?.title || `Chat ${chatId}`,
+        senderName: msg.senderName || msg.senderUsername || 'Unknown',
+        hasPhoto: false,
+        textPreview: textRaw.slice(0, 80),
+        outcome: 'ignored',
+        reason: 'image_required',
+      });
       return { ignored: true, reason: 'image_required' };
     }
   }
@@ -431,6 +558,53 @@ async function ingestTelegramMessage(msg, options = {}) {
 
     if (targetIssueId) {
       action = messageRole === 'media' ? 'attached_media' : 'updated';
+
+      if (messageRole === 'media' && text) {
+        // Album follow-up photo carrying the caption text when photo #1 had none
+        const parentIssue = tx.prepare('SELECT * FROM issues WHERE id = ?').get(targetIssueId);
+        if (parentIssue && (!parentIssue.reason || parentIssue.title === 'Screenshot Issue Report')) {
+          const st = extracted.structured;
+          const finalGroupName = st ? st.groupName : (isForwarded && msg.forwardedFromChat ? msg.forwardedFromChat : groupName);
+          const finalReporter = st ? st.reportedBy : (isForwarded && msg.forwardedFromName ? msg.forwardedFromName : senderName);
+          const resolvedReq = st && st.requestTime ? resolveRequestDateAndTime(st.requestTime, zoned.date) : { requestDate: zoned.date, requestTime: zoned.time12 };
+          const finalStatus = st ? st.status : (extracted.isResolution ? 'Fixed' : parentIssue.status);
+          const finalFixDesc = st ? st.fixDescription : parentIssue.fix_description;
+          const finalFixedTime = st ? st.fixedTime : (finalStatus === 'Fixed' ? (extracted.extractedFixTime || zoned.time12) : parentIssue.fixed_time);
+          const finalFixedDate = finalStatus === 'Fixed' || finalFixedTime ? (parentIssue.fixed_date || zoned.date) : null;
+
+          tx.prepare(
+            `UPDATE issues
+             SET title = ?,
+                 group_name = ?,
+                 reported_by = ?,
+                 reason = ?,
+                 request_date = ?,
+                 request_time = ?,
+                 so_reference = COALESCE(?, so_reference),
+                 status = ?,
+                 fix_description = ?,
+                 fixed_date = ?,
+                 fixed_time = ?,
+                 original_message = ?,
+                 updated_at = datetime('now')
+             WHERE id = ?`
+          ).run(
+            extracted.title,
+            finalGroupName,
+            finalReporter,
+            extracted.reason,
+            resolvedReq.requestDate || zoned.date,
+            resolvedReq.requestTime || zoned.time12,
+            extracted.soReference,
+            finalStatus,
+            finalFixDesc,
+            finalFixedDate,
+            finalFixedTime,
+            text,
+            targetIssueId
+          );
+        }
+      }
 
       if (messageRole === 'update') {
         const existingIssue = tx.prepare('SELECT * FROM issues WHERE id = ?').get(targetIssueId);
@@ -628,16 +802,29 @@ async function ingestTelegramMessage(msg, options = {}) {
     reportingDate: result.reportingDate,
   });
 
+  recordBotEvent({
+    chatId,
+    groupTitle: groupName,
+    senderName,
+    hasPhoto: hasPhotos,
+    textPreview: text.slice(0, 80),
+    outcome: result.action,
+    issueId: result.issueId,
+    reportingDate: result.reportingDate,
+  });
+
   return result;
 }
 
 /**
- * Convert a Telegraf ctx.message into our normalized message object.
+ * Convert a Telegraf ctx.message / channelPost into our normalized message object.
  */
 function normalizeTelegrafMessage(ctx, rawMessage = null) {
-  const m = rawMessage || ctx.message || ctx.editedMessage;
-  const chat = ctx.chat;
+  const m = rawMessage || ctx.message || ctx.editedMessage || ctx.channelPost || ctx.editedChannelPost;
+  if (!m) return null;
+  const chat = ctx.chat || m.chat;
   const from = m.from || {};
+  const senderChat = m.sender_chat || {};
 
   let forwardDate = null;
   let forwardedFromName = null;
@@ -674,12 +861,16 @@ function normalizeTelegrafMessage(ctx, rawMessage = null) {
       fileUniqueId: largest.file_unique_id,
       fileSize: largest.file_size,
     });
-  } else if (m.document && m.document.mime_type && m.document.mime_type.startsWith('image/')) {
+  } else if (
+    m.document &&
+    ((m.document.mime_type && m.document.mime_type.startsWith('image/')) ||
+      /\.(png|jpe?g|webp|gif|bmp)$/i.test(m.document.file_name || ''))
+  ) {
     photos.push({
       fileId: m.document.file_id,
       fileUniqueId: m.document.file_unique_id,
       fileName: m.document.file_name,
-      mimeType: m.document.mime_type,
+      mimeType: m.document.mime_type || 'image/jpeg',
       fileSize: m.document.file_size,
     });
   }
@@ -691,9 +882,16 @@ function normalizeTelegrafMessage(ctx, rawMessage = null) {
     messageId: m.message_id,
     replyToMessageId: m.reply_to_message ? m.reply_to_message.message_id : null,
     mediaGroupId: m.media_group_id || null,
-    senderId: from.id ? String(from.id) : null,
-    senderName: [from.first_name, from.last_name].filter(Boolean).join(' ') || from.username || 'Unknown',
-    senderUsername: from.username || null,
+    migrateFromChatId: m.migrate_from_chat_id ? String(m.migrate_from_chat_id) : null,
+    senderId: from.id ? String(from.id) : (senderChat.id ? String(senderChat.id) : null),
+    senderName:
+      [from.first_name, from.last_name].filter(Boolean).join(' ') ||
+      from.username ||
+      m.author_signature ||
+      senderChat.title ||
+      senderChat.username ||
+      'Unknown',
+    senderUsername: from.username || senderChat.username || null,
     text: m.text || m.caption || '',
     date: m.date,
     isForwarded,
@@ -885,146 +1083,362 @@ async function handleEditedTelegramMessage(msg, options = {}) {
   }
 
   emitDashboardEvent('issue_updated', { issueId: existing.issue_id });
+  recordBotEvent({
+    chatId,
+    groupTitle: msg.groupTitle || `Chat ${chatId}`,
+    senderName: msg.senderName || 'Telegram User',
+    hasPhoto: Array.isArray(msg.photos) && msg.photos.length > 0,
+    textPreview: text.slice(0, 80),
+    outcome: 'edited',
+    issueId: existing.issue_id,
+  });
   return { action: 'edited', issueId: existing.issue_id };
 }
 
+function isRecoverablePollingError(errMessage = '') {
+  return /\b409\b|Conflict|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|socket hang up|FetchError|network/i.test(
+    String(errMessage)
+  );
+}
+
+function schedulePollingRetry() {
+  if (manualStopRequested || pollingRetryTimer || !getActiveBotToken()) {
+    return;
+  }
+  const delays = [6000, 12000, 20000, 30000];
+  const delayMs = delays[Math.min(pollingRetryCount, delays.length - 1)];
+  pollingRetryCount += 1;
+
+  console.warn(`[TelegramBot] Scheduling polling reconnect in ${Math.round(delayMs / 1000)}s (attempt #${pollingRetryCount})`);
+  pollingRetryTimer = setTimeout(() => {
+    pollingRetryTimer = null;
+    if (!manualStopRequested && getActiveBotToken()) {
+      startTelegramBot().catch((err) => {
+        console.error('[TelegramBot] Scheduled reconnect failed:', err.message);
+      });
+    }
+  }, delayMs);
+  pollingRetryTimer.unref?.();
+}
+
+function createTelegrafBot(token) {
+  const bot = new Telegraf(token, {
+    telegram: { agent: ipv4Agent },
+  });
+
+  bot.catch((err) => {
+    console.error('[TelegramBot] Unhandled middleware error:', err.message);
+    recordBotEvent({
+      chatId: '-',
+      groupTitle: 'Telegram Bot',
+      senderName: 'System',
+      hasPhoto: false,
+      textPreview: err.message.slice(0, 80),
+      outcome: 'error',
+      reason: err.message,
+    });
+  });
+
+  bot.on(['text', 'photo', 'document'], async (ctx) => {
+    try {
+      pollingRetryCount = 0;
+      const chatType = ctx.chat?.type;
+      const normalized = normalizeTelegrafMessage(ctx);
+      if (!normalized) return;
+
+      // Allow private chats only for forwarded messages; groups must be authorized
+      const isPrivateForward = chatType === 'private' && normalized.isForwarded;
+      if (chatType === 'private' && !normalized.isForwarded) {
+        await ctx.reply(
+          'Forward an older issue message here to add it to the Daily Issue Report, or add me to an authorized support group.'
+        );
+        return;
+      }
+
+      const res = await ingestTelegramMessage(normalized, {
+        skipAuthGroupCheck: isPrivateForward,
+      });
+
+      if (isPrivateForward && !res.ignored && !res.duplicate) {
+        await ctx.reply(
+          `Saved forwarded issue #${res.issueId} to reporting date ${res.reportingDate}.`
+        );
+      }
+    } catch (err) {
+      console.error('[TelegramBot] Error handling message:', err.message);
+    }
+  });
+
+  bot.on('channel_post', async (ctx) => {
+    try {
+      pollingRetryCount = 0;
+      const normalized = normalizeTelegrafMessage(ctx, ctx.channelPost);
+      if (!normalized) return;
+      await ingestTelegramMessage(normalized);
+    } catch (err) {
+      console.error('[TelegramBot] Error handling channel_post:', err.message);
+    }
+  });
+
+  bot.on('migrate_to_chat_id', (ctx) => {
+    try {
+      const oldId = String(ctx.chat?.id || '');
+      const newId = ctx.message?.migrate_to_chat_id ? String(ctx.message.migrate_to_chat_id) : '';
+      if (oldId && newId) {
+        const db = getDb();
+        const existingOld = db.prepare('SELECT id FROM telegram_groups WHERE chat_id = ?').get(oldId);
+        const existingNew = db.prepare('SELECT id FROM telegram_groups WHERE chat_id = ?').get(newId);
+        if (existingOld && !existingNew) {
+          db.prepare(
+            `UPDATE telegram_groups SET chat_id = ?, group_type = 'supergroup', updated_at = datetime('now') WHERE id = ?`
+          ).run(newId, existingOld.id);
+        }
+      }
+    } catch (err) {
+      console.error('[TelegramBot] Error handling group migration:', err.message);
+    }
+  });
+
+  bot.on('edited_message', async (ctx) => {
+    try {
+      if (ctx.chat?.type === 'private') return;
+      const normalized = normalizeTelegrafMessage(ctx, ctx.editedMessage);
+      if (!normalized) return;
+      await handleEditedTelegramMessage(normalized);
+    } catch (err) {
+      console.error('[TelegramBot] Error handling edited_message:', err.message);
+    }
+  });
+
+  bot.on('edited_channel_post', async (ctx) => {
+    try {
+      const normalized = normalizeTelegrafMessage(ctx, ctx.editedChannelPost);
+      if (!normalized) return;
+      await handleEditedTelegramMessage(normalized);
+    } catch (err) {
+      console.error('[TelegramBot] Error handling edited_channel_post:', err.message);
+    }
+  });
+
+  return bot;
+}
+
 /**
- * Start or reload the Telegraf bot. If no token is configured, stays safely in standby mode.
+ * Start or reload the Telegraf bot. Uses Webhook mode on Render/HTTPS or Polling with 409/network auto-retry.
  */
 async function startTelegramBot(overrideToken = null) {
-  if (overrideToken !== null) {
-    setSetting('telegram_bot_token', overrideToken.trim());
-  }
-
-  if (botInstance) {
-    try {
-      botInstance.stop('Reloading bot');
-    } catch {
-      // ignore stop errors when not polling
-    }
-    botInstance = null;
-  }
-
-  const token = getActiveBotToken();
-  if (!token) {
-    botState = {
-      status: 'standby',
-      username: null,
-      lastError: null,
-      startedAt: null,
-    };
-    return getBotStatus();
-  }
-
-  try {
-    const bot = new Telegraf(token, {
-      telegram: { agent: ipv4Agent },
-    });
-
-    bot.on(['text', 'photo', 'document'], async (ctx) => {
-      try {
-        const chatType = ctx.chat?.type;
-        const normalized = normalizeTelegrafMessage(ctx);
-
-        // Allow private chats only for forwarded messages; groups must be authorized
-        const isPrivateForward = chatType === 'private' && normalized.isForwarded;
-        if (chatType === 'private' && !normalized.isForwarded) {
-          await ctx.reply(
-            'Forward an older issue message here to add it to the Daily Issue Report, or add me to an authorized support group.'
-          );
-          return;
-        }
-
-        const res = await ingestTelegramMessage(normalized, {
-          skipAuthGroupCheck: isPrivateForward,
-        });
-
-        if (isPrivateForward && !res.ignored && !res.duplicate) {
-          await ctx.reply(
-            `Saved forwarded issue #${res.issueId} to reporting date ${res.reportingDate}.`
-          );
-        }
-      } catch (err) {
-        console.error('[TelegramBot] Error handling message:', err.message);
-      }
-    });
-
-    bot.on('edited_message', async (ctx) => {
-      try {
-        if (ctx.chat?.type === 'private') return;
-        const normalized = normalizeTelegrafMessage(ctx, ctx.editedMessage);
-        await handleEditedTelegramMessage(normalized);
-      } catch (err) {
-        console.error('[TelegramBot] Error handling edited_message:', err.message);
-      }
-    });
-
-    bot.on('edited_channel_post', async (ctx) => {
-      try {
-        const normalized = normalizeTelegrafMessage(ctx, ctx.editedChannelPost);
-        await handleEditedTelegramMessage(normalized);
-      } catch (err) {
-        console.error('[TelegramBot] Error handling edited_channel_post:', err.message);
-      }
-    });
-
-    const me = await bot.telegram.getMe();
-
-    let hasAvatar = false;
-    let avatarPath = null;
-    try {
-      const photos = await bot.telegram.getUserProfilePhotos(me.id, 0, 1);
-      if (photos && photos.total_count > 0 && photos.photos[0] && photos.photos[0].length > 0) {
-        const biggest = photos.photos[0][photos.photos[0].length - 1];
-        const link = await getTelegramFileUrlIPv4(biggest.file_id);
-        const buf = await downloadUrlToBuffer(link);
-        if (buf && buf.length > 16) {
-          avatarPath = path.join(config.paths.screenshots, 'bot_avatar.jpg');
-          fs.writeFileSync(avatarPath, buf);
-          hasAvatar = true;
-        }
-      }
-    } catch {
-      // ignore if bot has no profile photo or network issue
+  const work = (async () => {
+    manualStopRequested = false;
+    if (pollingRetryTimer) {
+      clearTimeout(pollingRetryTimer);
+      pollingRetryTimer = null;
     }
 
-    bot.launch({ dropPendingUpdates: false }).catch((err) => {
-      botState.status = 'error';
-      botState.lastError = err.message;
+    if (overrideToken !== null) {
+      setSetting('telegram_bot_token', overrideToken.trim());
+    }
+
+    if (botInstance) {
+      const prevBot = botInstance;
+      botInstance = null;
+      try {
+        prevBot.stop('Reloading bot');
+      } catch {
+        // ignore stop errors when not polling
+      }
+    }
+
+    const token = getActiveBotToken();
+    if (!token) {
+      botState = {
+        status: 'standby',
+        mode: null,
+        webhookUrl: null,
+        displayName: null,
+        username: null,
+        hasAvatar: false,
+        avatarPath: null,
+        lastError: null,
+        startedAt: null,
+      };
       emitDashboardEvent('bot_status', getBotStatus());
-    });
+      return getBotStatus();
+    }
 
+    try {
+      const bot = createTelegrafBot(token);
+      const me = await bot.telegram.getMe();
+      bot.botInfo = me;
+
+      let hasAvatar = false;
+      let avatarPath = null;
+      try {
+        const photos = await bot.telegram.getUserProfilePhotos(me.id, 0, 1);
+        if (photos && photos.total_count > 0 && photos.photos[0] && photos.photos[0].length > 0) {
+          const biggest = photos.photos[0][photos.photos[0].length - 1];
+          const link = await getTelegramFileUrlIPv4(biggest.file_id);
+          const buf = await downloadUrlToBuffer(link);
+          if (buf && buf.length > 16) {
+            avatarPath = path.join(config.paths.screenshots, 'bot_avatar.jpg');
+            fs.writeFileSync(avatarPath, buf);
+            hasAvatar = true;
+          }
+        }
+      } catch {
+        // ignore if bot has no profile photo or network issue
+      }
+
+      const webhookBase = getWebhookBaseUrl();
+      if (webhookBase) {
+        const webhookEndpoint = `${webhookBase}/api/telegram/webhook`;
+        try {
+          await callTelegramApiIPv4('setWebhook', {
+            json: {
+              url: webhookEndpoint,
+              secret_token: getWebhookSecret(token),
+              allowed_updates: ['message', 'edited_message', 'channel_post', 'edited_channel_post'],
+              drop_pending_updates: false,
+            },
+          });
+
+          botInstance = bot;
+          pollingRetryCount = 0;
+          botState = {
+            status: 'running',
+            mode: 'webhook',
+            webhookUrl: webhookEndpoint,
+            displayName: me.first_name || me.username,
+            username: me.username,
+            hasAvatar,
+            avatarPath,
+            lastError: null,
+            startedAt: new Date().toISOString(),
+          };
+          console.log(`[TelegramBot] Webhook active at ${webhookEndpoint} (@${me.username})`);
+          emitDashboardEvent('bot_status', getBotStatus());
+          return getBotStatus();
+        } catch (whErr) {
+          console.warn(`[TelegramBot] setWebhook failed (${whErr.message}), falling back to polling`);
+        }
+      }
+
+      await callTelegramApiIPv4('deleteWebhook', { json: { drop_pending_updates: false } }).catch(() => {});
+
+      botInstance = bot;
+      botState = {
+        status: 'running',
+        mode: 'polling',
+        webhookUrl: null,
+        displayName: me.first_name || me.username,
+        username: me.username,
+        hasAvatar,
+        avatarPath,
+        lastError: null,
+        startedAt: new Date().toISOString(),
+      };
+
+      bot.launch({ dropPendingUpdates: false }).catch((err) => {
+        if (manualStopRequested || botInstance !== bot) return;
+        botState.status = 'error';
+        botState.lastError = err.message;
+        emitDashboardEvent('bot_status', getBotStatus());
+        recordBotEvent({
+          chatId: '-',
+          groupTitle: 'Telegram Polling',
+          senderName: 'System',
+          hasPhoto: false,
+          textPreview: err.message.slice(0, 80),
+          outcome: 'error',
+          reason: err.message,
+        });
+        if (isRecoverablePollingError(err.message)) {
+          schedulePollingRetry();
+        }
+      });
+    } catch (err) {
+      botState = {
+        status: 'error',
+        mode: null,
+        webhookUrl: null,
+        displayName: null,
+        username: null,
+        hasAvatar: false,
+        avatarPath: null,
+        lastError: err.message,
+        startedAt: null,
+      };
+      if (isRecoverablePollingError(err.message)) {
+        schedulePollingRetry();
+      }
+    }
+
+    emitDashboardEvent('bot_status', getBotStatus());
+    return getBotStatus();
+  })();
+
+  botInitPromise = work;
+  try {
+    return await work;
+  } finally {
+    if (botInitPromise === work) {
+      botInitPromise = null;
+    }
+  }
+}
+
+async function handleTelegramWebhookUpdate(update) {
+  if (!update || typeof update !== 'object') {
+    throw new Error('Invalid Telegram update payload');
+  }
+  if (!botInstance && botInitPromise) {
+    await botInitPromise;
+  }
+  if (!botInstance) {
+    const token = getActiveBotToken();
+    if (!token) {
+      throw new Error('Telegram bot token is not configured');
+    }
+    const bot = createTelegrafBot(token);
+    try {
+      bot.botInfo = await bot.telegram.getMe();
+    } catch {
+      const botId = Number(token.split(':')[0]) || 0;
+      bot.botInfo = {
+        id: botId,
+        is_bot: true,
+        first_name: botState.displayName || 'Bot',
+        username: botState.username || 'bot',
+      };
+    }
     botInstance = bot;
     botState = {
+      ...botState,
       status: 'running',
-      displayName: me.first_name || me.username,
-      username: me.username,
-      hasAvatar,
-      avatarPath,
+      mode: 'webhook',
+      displayName: bot.botInfo?.first_name || bot.botInfo?.username || botState.displayName,
+      username: bot.botInfo?.username || botState.username,
       lastError: null,
-      startedAt: new Date().toISOString(),
-    };
-  } catch (err) {
-    botState = {
-      status: 'error',
-      username: null,
-      lastError: err.message,
-      startedAt: null,
+      startedAt: botState.startedAt || new Date().toISOString(),
     };
   }
-
-  emitDashboardEvent('bot_status', getBotStatus());
-  return getBotStatus();
+  await botInstance.handleUpdate(update);
 }
 
 function stopTelegramBot() {
+  manualStopRequested = true;
+  if (pollingRetryTimer) {
+    clearTimeout(pollingRetryTimer);
+    pollingRetryTimer = null;
+  }
+  pollingRetryCount = 0;
   if (botInstance) {
+    const prev = botInstance;
+    botInstance = null;
     try {
-      botInstance.stop('Server shutdown');
+      prev.stop('Server shutdown');
     } catch {
       // ignore
     }
-    botInstance = null;
   }
   botState.status = 'standby';
 }
@@ -1111,6 +1525,10 @@ async function sendDocumentToTelegramGroup(chatId, filePath, filename, caption =
 
 module.exports = {
   getBotStatus,
+  getWebhookSecret,
+  verifyWebhookSecret,
+  handleTelegramWebhookUpdate,
+  normalizeTelegrafMessage,
   startTelegramBot,
   stopTelegramBot,
   ingestTelegramMessage,

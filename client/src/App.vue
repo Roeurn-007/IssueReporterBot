@@ -40,7 +40,18 @@ const selectedDate = ref('');
 const todaySummary = ref(null);
 const activeDayData = ref(null);
 const reportsList = ref([]);
-const botStatus = ref({ status: 'standby', tokenConfigured: false, username: null });
+const botStatus = ref({ status: 'standby', mode: null, tokenConfigured: false, username: null, recentEvents: [] });
+const reconnectingBot = ref(false);
+const botStatusLabel = computed(() => {
+  if (botStatus.value.status === 'running') return 'Online';
+  if (botStatus.value.status === 'error') return 'Error';
+  return 'Standby';
+});
+const botStatusBadgeClass = computed(() => {
+  if (botStatus.value.status === 'running') return 'bg-emerald-100 text-emerald-700';
+  if (botStatus.value.status === 'error') return 'bg-rose-100 text-rose-700';
+  return 'bg-amber-100 text-amber-800';
+});
 const groups = ref([]);
 const settings = ref({});
 const backups = ref([]);
@@ -153,6 +164,12 @@ function connectSSE() {
         notify(`Auto-Export Telegram Error: ${evt.payload?.error || 'Failed to send'}`);
       } else if (evt.type === 'bot_status') {
         botStatus.value = evt.payload;
+      } else if (evt.type === 'bot_activity') {
+        const currentEvents = Array.isArray(botStatus.value.recentEvents) ? botStatus.value.recentEvents : [];
+        botStatus.value = {
+          ...botStatus.value,
+          recentEvents: [evt.payload, ...currentEvents].slice(0, 15),
+        };
       }
     } catch {
       // ignore heartbeat
@@ -556,6 +573,36 @@ async function saveBotToken() {
   notify(`Telegram bot status: ${res.bot.status}`);
 }
 
+async function reconnectBot() {
+  reconnectingBot.value = true;
+  try {
+    const res = await apiFetch('/telegram/reconnect', { method: 'POST' });
+    botStatus.value = res.bot;
+    notify(`Telegram bot status: ${res.bot.status}`);
+  } catch (err) {
+    notify(err.message || 'Failed to reconnect bot', 'error');
+  } finally {
+    reconnectingBot.value = false;
+  }
+}
+
+async function authorizeFromEvent(evt) {
+  if (!evt?.chatId) return;
+  try {
+    await apiFetch('/telegram/groups', {
+      method: 'POST',
+      body: JSON.stringify({
+        chatId: String(evt.chatId),
+        title: evt.groupTitle || `Group ${evt.chatId}`,
+      }),
+    });
+    notify(`Authorized "${evt.groupTitle || evt.chatId}" for collection`);
+    await loadTelegramData();
+  } catch (err) {
+    notify(err.message || 'Failed to authorize group', 'error');
+  }
+}
+
 function onManualImageChange(e) {
   manualImageFile.value = (e.target.files && e.target.files[0]) || null;
 }
@@ -862,10 +909,10 @@ onUnmounted(() => {
             </div>
           </div>
           <span
-            :class="botStatus.status === 'running' ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-800'"
+            :class="botStatusBadgeClass"
             class="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold"
           >
-            {{ botStatus.status === 'running' ? 'Online' : 'Standby' }}
+            {{ botStatusLabel }}
           </span>
         </div>
         <div :class="sidebarCollapsed ? 'flex-col gap-2' : 'justify-between gap-2'" class="flex items-center">
@@ -1133,6 +1180,57 @@ onUnmounted(() => {
           </table>
         </div>
 
+        <!-- Live Bot Incoming Activity / Diagnostics -->
+        <div class="rounded-xl border border-slate-200 bg-white p-6 space-y-3">
+          <div class="flex items-center justify-between">
+            <div>
+              <h3 class="text-base font-semibold text-slate-900">Recent Incoming Telegram Activity</h3>
+              <p class="text-xs text-slate-500">Live diagnostics showing collected messages or why an incoming message was skipped.</p>
+            </div>
+          </div>
+          <div v-if="!botStatus.recentEvents || botStatus.recentEvents.length === 0" class="rounded-lg border border-dashed border-slate-200 bg-slate-50 p-4 text-center text-xs text-slate-400">
+            No incoming Telegram events recorded since the server started.
+          </div>
+          <div v-else class="divide-y divide-slate-100 rounded-lg border border-slate-200">
+            <div
+              v-for="evt in botStatus.recentEvents"
+              :key="evt.id"
+              class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
+            >
+              <div class="min-w-0 flex-1">
+                <div class="flex items-center gap-2">
+                  <span
+                    :class="
+                      evt.outcome === 'ignored'
+                        ? 'bg-amber-100 text-amber-800'
+                        : evt.outcome === 'error'
+                        ? 'bg-rose-100 text-rose-700'
+                        : 'bg-emerald-100 text-emerald-700'
+                    "
+                    class="rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase"
+                  >
+                    {{ evt.outcome }}
+                  </span>
+                  <span class="font-semibold text-slate-800">{{ evt.groupTitle }}</span>
+                  <span class="text-slate-400">by {{ evt.senderName }}</span>
+                  <span v-if="evt.reason" class="font-mono text-[11px] text-rose-600">({{ evt.reason }})</span>
+                </div>
+                <p v-if="evt.textPreview" class="mt-0.5 truncate text-slate-500">{{ evt.textPreview }}</p>
+              </div>
+              <div class="flex items-center gap-2 shrink-0">
+                <button
+                  v-if="evt.reason === 'unauthorized_or_disabled_group' && !groups.some((g) => g.chat_id === String(evt.chatId))"
+                  @click="authorizeFromEvent(evt)"
+                  class="rounded bg-blue-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-blue-800"
+                >
+                  + Authorize Group
+                </button>
+                <span class="text-[11px] text-slate-400">{{ new Date(evt.timestamp).toLocaleTimeString() }}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <!-- Export History for Selected Day -->
         <div v-if="activeDayData.summary.exports.length > 0" class="rounded-xl border border-slate-200 bg-white p-5">
           <h3 class="text-sm font-semibold text-slate-900">Export History ({{ activeDayData.summary.reportingDate }})</h3>
@@ -1261,6 +1359,57 @@ onUnmounted(() => {
             </tbody>
           </table>
         </div>
+
+        <!-- Live Bot Incoming Activity / Diagnostics -->
+        <div class="rounded-xl border border-slate-200 bg-white p-6 space-y-3">
+          <div class="flex items-center justify-between">
+            <div>
+              <h3 class="text-base font-semibold text-slate-900">Recent Incoming Telegram Activity</h3>
+              <p class="text-xs text-slate-500">Live diagnostics showing collected messages or why an incoming message was skipped.</p>
+            </div>
+          </div>
+          <div v-if="!botStatus.recentEvents || botStatus.recentEvents.length === 0" class="rounded-lg border border-dashed border-slate-200 bg-slate-50 p-4 text-center text-xs text-slate-400">
+            No incoming Telegram events recorded since the server started.
+          </div>
+          <div v-else class="divide-y divide-slate-100 rounded-lg border border-slate-200">
+            <div
+              v-for="evt in botStatus.recentEvents"
+              :key="evt.id"
+              class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
+            >
+              <div class="min-w-0 flex-1">
+                <div class="flex items-center gap-2">
+                  <span
+                    :class="
+                      evt.outcome === 'ignored'
+                        ? 'bg-amber-100 text-amber-800'
+                        : evt.outcome === 'error'
+                        ? 'bg-rose-100 text-rose-700'
+                        : 'bg-emerald-100 text-emerald-700'
+                    "
+                    class="rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase"
+                  >
+                    {{ evt.outcome }}
+                  </span>
+                  <span class="font-semibold text-slate-800">{{ evt.groupTitle }}</span>
+                  <span class="text-slate-400">by {{ evt.senderName }}</span>
+                  <span v-if="evt.reason" class="font-mono text-[11px] text-rose-600">({{ evt.reason }})</span>
+                </div>
+                <p v-if="evt.textPreview" class="mt-0.5 truncate text-slate-500">{{ evt.textPreview }}</p>
+              </div>
+              <div class="flex items-center gap-2 shrink-0">
+                <button
+                  v-if="evt.reason === 'unauthorized_or_disabled_group' && !groups.some((g) => g.chat_id === String(evt.chatId))"
+                  @click="authorizeFromEvent(evt)"
+                  class="rounded bg-blue-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-blue-800"
+                >
+                  + Authorize Group
+                </button>
+                <span class="text-[11px] text-slate-400">{{ new Date(evt.timestamp).toLocaleTimeString() }}</span>
+              </div>
+            </div>
+          </div>
+        </div>
       </section>
 
       <!-- TELEGRAM & GROUPS PAGE -->
@@ -1299,10 +1448,16 @@ onUnmounted(() => {
                 <div class="flex items-center gap-2">
                   <h3 class="text-base font-semibold text-slate-900">{{ botStatus.displayName || 'Telegram Bot' }}</h3>
                   <span
-                    :class="botStatus.status === 'running' ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-800'"
+                    :class="botStatusBadgeClass"
                     class="rounded-full px-2.5 py-0.5 text-xs font-semibold"
                   >
-                    {{ botStatus.status === 'running' ? 'Online' : botStatus.status }}
+                    {{ botStatusLabel }}
+                  </span>
+                  <span
+                    v-if="botStatus.status === 'running' && botStatus.mode"
+                    class="rounded-full bg-blue-50 px-2 py-0.5 text-[11px] font-medium text-blue-700"
+                  >
+                    {{ botStatus.mode === 'webhook' ? 'Webhook' : 'Polling' }}
                   </span>
                 </div>
                 <p class="text-xs text-slate-500">
@@ -1312,6 +1467,15 @@ onUnmounted(() => {
                 </p>
               </div>
             </div>
+            <button
+              v-if="botStatus.tokenConfigured"
+              @click="reconnectBot"
+              :disabled="reconnectingBot"
+              class="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+            >
+              <RefreshCw :class="{ 'animate-spin': reconnectingBot }" class="h-3.5 w-3.5" />
+              <span>{{ reconnectingBot ? 'Reconnecting...' : 'Reconnect Bot' }}</span>
+            </button>
           </div>
           <div class="flex flex-wrap gap-3">
             <div class="relative flex-1 min-w-[260px]">
@@ -1393,6 +1557,57 @@ onUnmounted(() => {
               </tr>
             </tbody>
           </table>
+        </div>
+
+        <!-- Live Bot Incoming Activity / Diagnostics -->
+        <div class="rounded-xl border border-slate-200 bg-white p-6 space-y-3">
+          <div class="flex items-center justify-between">
+            <div>
+              <h3 class="text-base font-semibold text-slate-900">Recent Incoming Telegram Activity</h3>
+              <p class="text-xs text-slate-500">Live diagnostics showing collected messages or why an incoming message was skipped.</p>
+            </div>
+          </div>
+          <div v-if="!botStatus.recentEvents || botStatus.recentEvents.length === 0" class="rounded-lg border border-dashed border-slate-200 bg-slate-50 p-4 text-center text-xs text-slate-400">
+            No incoming Telegram events recorded since the server started.
+          </div>
+          <div v-else class="divide-y divide-slate-100 rounded-lg border border-slate-200">
+            <div
+              v-for="evt in botStatus.recentEvents"
+              :key="evt.id"
+              class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
+            >
+              <div class="min-w-0 flex-1">
+                <div class="flex items-center gap-2">
+                  <span
+                    :class="
+                      evt.outcome === 'ignored'
+                        ? 'bg-amber-100 text-amber-800'
+                        : evt.outcome === 'error'
+                        ? 'bg-rose-100 text-rose-700'
+                        : 'bg-emerald-100 text-emerald-700'
+                    "
+                    class="rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase"
+                  >
+                    {{ evt.outcome }}
+                  </span>
+                  <span class="font-semibold text-slate-800">{{ evt.groupTitle }}</span>
+                  <span class="text-slate-400">by {{ evt.senderName }}</span>
+                  <span v-if="evt.reason" class="font-mono text-[11px] text-rose-600">({{ evt.reason }})</span>
+                </div>
+                <p v-if="evt.textPreview" class="mt-0.5 truncate text-slate-500">{{ evt.textPreview }}</p>
+              </div>
+              <div class="flex items-center gap-2 shrink-0">
+                <button
+                  v-if="evt.reason === 'unauthorized_or_disabled_group' && !groups.some((g) => g.chat_id === String(evt.chatId))"
+                  @click="authorizeFromEvent(evt)"
+                  class="rounded bg-blue-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-blue-800"
+                >
+                  + Authorize Group
+                </button>
+                <span class="text-[11px] text-slate-400">{{ new Date(evt.timestamp).toLocaleTimeString() }}</span>
+              </div>
+            </div>
+          </div>
         </div>
 
         <!-- Manual Forward / Message Ingestion (Collapsible) -->

@@ -8,6 +8,8 @@ const { requireAuth } = require('../middleware/auth');
 const { getDb } = require('../db/database');
 const {
   getBotStatus,
+  verifyWebhookSecret,
+  handleTelegramWebhookUpdate,
   startTelegramBot,
   ingestTelegramMessage,
   sendToTelegramGroup,
@@ -32,10 +34,31 @@ const upload = multer({
 });
 
 const router = express.Router();
+
+// Public Telegram Webhook endpoint verified via X-Telegram-Bot-Api-Secret-Token
+router.post('/webhook', async (req, res) => {
+  const secretHeader = req.get('x-telegram-bot-api-secret-token') || '';
+  if (!verifyWebhookSecret(secretHeader)) {
+    return res.status(401).json({ error: 'Invalid webhook secret token' });
+  }
+  try {
+    await handleTelegramWebhookUpdate(req.body);
+    return res.json({ ok: true });
+  } catch (err) {
+    console.error('[TelegramWebhook] Error handling update:', err.message);
+    return res.status(200).json({ ok: false, error: err.message });
+  }
+});
+
 router.use(requireAuth);
 
 router.get('/status', (req, res) => {
   res.json({ bot: getBotStatus() });
+});
+
+router.post('/reconnect', async (req, res) => {
+  const status = await startTelegramBot();
+  res.json({ bot: status });
 });
 
 router.get('/avatar', (req, res) => {
