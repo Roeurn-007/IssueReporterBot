@@ -1,7 +1,6 @@
 const { getDb, withTransaction } = require('../db/database');
 const { toZonedParts } = require('../utils/timezone');
 const {
-  getTimezone,
   getSetting,
   ensureDailyReport,
   markReportUpdated,
@@ -15,6 +14,7 @@ const {
   buildTelegramLink,
   insertMessageAttachments,
 } = require('./telegramNormalizer');
+const { evaluateIngestionPolicy, resolveTargetIssue } = require('./telegramCollectionPolicy');
 
 function buildResolvedIssueFields({
   extracted,
@@ -55,107 +55,29 @@ function buildResolvedIssueFields({
   };
 }
 
-function logIgnoredMessage(msg, chatId, groupRow, reason) {
-  recordBotEvent({
-    chatId,
-    groupTitle: msg.groupTitle || groupRow?.title || `Chat ${chatId}`,
-    senderName: msg.senderName || msg.senderUsername || 'Unknown',
-    hasPhoto: Array.isArray(msg.photos) && msg.photos.length > 0,
-    textPreview: (msg.text || msg.caption || '').trim().slice(0, 80),
-    outcome: 'ignored',
-    reason,
-  });
-}
-
 /**
  * Core ingestion pipeline for any normalized Telegram message (live, forwarded, or simulated in tests).
  */
 async function ingestTelegramMessage(msg, options = {}) {
   const { skipAuthGroupCheck = false, skipDownload = false, deferNetwork = false } = options;
   const db = getDb();
-  const tz = getTimezone();
 
-  const chatId = String(msg.chatId);
-  const messageId = Number(msg.messageId);
-  const hasPhotos = Array.isArray(msg.photos) && msg.photos.length > 0;
-
-  const collectionEnabled = getSetting('collection_enabled', 'true') === 'true';
-  if (!collectionEnabled && !skipAuthGroupCheck) {
-    logIgnoredMessage(msg, chatId, null, 'collection_disabled');
-    return { ignored: true, reason: 'collection_disabled' };
+  const check = evaluateIngestionPolicy(db, msg, skipAuthGroupCheck);
+  if (!check.proceed) {
+    return check.response;
   }
 
-  // Check duplicate message
-  const existingMsg = db
-    .prepare('SELECT id, issue_id FROM telegram_messages WHERE chat_id = ? AND message_id = ?')
-    .get(chatId, messageId);
-  if (existingMsg) {
-    return { duplicate: true, messageDbId: existingMsg.id, issueId: existingMsg.issue_id };
-  }
-
-  // Handle supergroup migration transparently if Telegram migrated this chat ID
-  if (msg.migrateFromChatId) {
-    const oldChatId = String(msg.migrateFromChatId);
-    const oldGroup = db.prepare('SELECT * FROM telegram_groups WHERE chat_id = ?').get(oldChatId);
-    const newGroup = db.prepare('SELECT * FROM telegram_groups WHERE chat_id = ?').get(chatId);
-    if (oldGroup && !newGroup) {
-      db.prepare(
-        `UPDATE telegram_groups SET chat_id = ?, group_type = 'supergroup', updated_at = datetime('now') WHERE id = ?`
-      ).run(chatId, oldGroup.id);
-    }
-  }
-
-  // Check authorized group (unless manual forward / test bypass)
-  const groupRow = db.prepare('SELECT * FROM telegram_groups WHERE chat_id = ?').get(chatId);
-  if (!skipAuthGroupCheck && (!groupRow || !groupRow.is_enabled)) {
-    logIgnoredMessage(msg, chatId, groupRow, 'unauthorized_or_disabled_group');
-    return { ignored: true, reason: 'unauthorized_or_disabled_group' };
-  }
-
-  // Determine timestamps in Asia/Phnom_Penh
-  const msgDateInput = msg.date ? msg.date : Math.floor(Date.now() / 1000);
-  const forwardOrigDateInput = msg.forwardDate || null;
-  const effectiveTimestamp = forwardOrigDateInput || msgDateInput;
-  const zoned = toZonedParts(effectiveTimestamp, tz);
-  const reportingDate = zoned.date;
-
-  // Enforce customizable working days (everyday | mon_fri | sat_sun)
-  const collectionDays = getSetting('collection_days', 'everyday');
-  if (!skipAuthGroupCheck && collectionDays !== 'everyday') {
-    const [y, m, d] = reportingDate.split('-').map(Number);
-    const dayOfWeek = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
-    const isWeekend = dayOfWeek === 0 || dayOfWeek === 6;
-    if ((collectionDays === 'mon_fri' && isWeekend) || (collectionDays === 'sat_sun' && !isWeekend)) {
-      logIgnoredMessage(msg, chatId, groupRow, 'outside_working_days');
-      return { ignored: true, reason: 'outside_working_days', collectionDays };
-    }
-  }
-
-  // Enforce customizable collection end time (e.g. 14:40 or 23:59 for whole day)
-  const collectionEndTime = (getSetting('collection_end_time', '23:59') || '23:59').trim();
-  if (!skipAuthGroupCheck && collectionEndTime && collectionEndTime !== '23:59' && collectionEndTime !== '24:00') {
-    const msgHHMM = zoned.time24.slice(0, 5);
-    if (msgHHMM > collectionEndTime) {
-      logIgnoredMessage(msg, chatId, groupRow, 'after_collection_end_time');
-      return { ignored: true, reason: 'after_collection_end_time', collectionEndTime };
-    }
-  }
-
-  // If require_image_for_issue is enabled, ignore standalone text-only chat messages (allow replies to existing issues)
-  const requireImage = getSetting('require_image_for_issue', 'true') === 'true';
-  if (!skipAuthGroupCheck && requireImage && !hasPhotos) {
-    let isReplyToExistingIssue = false;
-    if (msg.replyToMessageId) {
-      const parentMsg = db
-        .prepare('SELECT issue_id FROM telegram_messages WHERE chat_id = ? AND message_id = ? AND issue_id IS NOT NULL')
-        .get(chatId, Number(msg.replyToMessageId));
-      isReplyToExistingIssue = Boolean(parentMsg);
-    }
-    if (!isReplyToExistingIssue) {
-      logIgnoredMessage(msg, chatId, groupRow, 'image_required');
-      return { ignored: true, reason: 'image_required' };
-    }
-  }
+  const {
+    tz,
+    chatId,
+    messageId,
+    hasPhotos,
+    groupRow,
+    msgDateInput,
+    forwardOrigDateInput,
+    zoned,
+    reportingDate,
+  } = check.context;
 
   const text = (msg.text || msg.caption || '').trim();
   const senderName = msg.senderName || msg.senderUsername || 'Unknown';
@@ -185,68 +107,14 @@ async function ingestTelegramMessage(msg, options = {}) {
       ).run(msg.groupTitle || '', zoned.isoUtc, chatId);
     }
 
-    let targetIssueId = null;
-    let messageRole = 'issue';
-    let needsLinkReview = 0;
+    const { targetIssueId: resolvedId, messageRole, needsLinkReview } = resolveTargetIssue(tx, {
+      msg,
+      chatId,
+      reportingDate,
+      extracted,
+    });
 
-    if (msg.mediaGroupId) {
-      const albumMsg = tx
-        .prepare(
-          `SELECT issue_id FROM telegram_messages
-           WHERE chat_id = ? AND media_group_id = ? AND issue_id IS NOT NULL
-           ORDER BY id ASC LIMIT 1`
-        )
-        .get(chatId, String(msg.mediaGroupId));
-      if (albumMsg) {
-        targetIssueId = albumMsg.issue_id;
-        messageRole = 'media';
-      }
-    }
-
-    if (!targetIssueId && msg.replyToMessageId) {
-      const parentMsg = tx
-        .prepare(
-          `SELECT issue_id FROM telegram_messages
-           WHERE chat_id = ? AND message_id = ? AND issue_id IS NOT NULL`
-        )
-        .get(chatId, Number(msg.replyToMessageId));
-      if (parentMsg) {
-        targetIssueId = parentMsg.issue_id;
-        messageRole = 'update';
-      }
-    }
-
-    if (!targetIssueId && extracted.isResolution && extracted.soReference) {
-      const soMatch = tx
-        .prepare(
-          `SELECT id FROM issues
-           WHERE reporting_date = ? AND so_reference = ? AND status NOT IN ('Closed')
-           ORDER BY id DESC LIMIT 1`
-        )
-        .get(reportingDate, extracted.soReference);
-      if (soMatch) {
-        targetIssueId = soMatch.id;
-        messageRole = 'update';
-      }
-    }
-
-    if (!targetIssueId && extracted.isResolution) {
-      const openIssues = tx
-        .prepare(
-          `SELECT id FROM issues
-           WHERE reporting_date = ? AND group_id = ? AND status IN ('New', 'Pending', 'In Progress')
-           ORDER BY id DESC`
-        )
-        .all(reportingDate, chatId);
-
-      if (openIssues.length === 1) {
-        targetIssueId = openIssues[0].id;
-        messageRole = 'update';
-      } else if (openIssues.length > 1) {
-        needsLinkReview = 1;
-      }
-    }
-
+    let targetIssueId = resolvedId;
     let action = 'created';
 
     if (targetIssueId) {
@@ -269,34 +137,16 @@ async function ingestTelegramMessage(msg, options = {}) {
           });
           tx.prepare(
             `UPDATE issues
-             SET title = ?,
-                 group_name = ?,
-                 reported_by = ?,
-                 reason = ?,
-                 request_date = ?,
-                 request_time = ?,
-                 so_reference = COALESCE(?, so_reference),
-                 status = ?,
-                 fix_description = ?,
-                 fixed_date = ?,
-                 fixed_time = ?,
-                 original_message = ?,
-                 updated_at = datetime('now')
+             SET title = ?, group_name = ?, reported_by = ?, reason = ?,
+                 request_date = ?, request_time = ?, so_reference = COALESCE(?, so_reference),
+                 status = ?, fix_description = ?, fixed_date = ?, fixed_time = ?,
+                 original_message = ?, updated_at = datetime('now')
              WHERE id = ?`
           ).run(
-            extracted.title,
-            fields.finalGroupName,
-            fields.finalReporter,
-            extracted.reason,
-            fields.finalRequestDate,
-            fields.finalRequestTime,
-            extracted.soReference,
-            fields.finalStatus,
-            fields.finalFixDesc,
-            fields.finalFixedDate,
-            fields.finalFixedTime,
-            text,
-            targetIssueId
+            extracted.title, fields.finalGroupName, fields.finalReporter, extracted.reason,
+            fields.finalRequestDate, fields.finalRequestTime, extracted.soReference,
+            fields.finalStatus, fields.finalFixDesc, fields.finalFixedDate, fields.finalFixedTime,
+            text, targetIssueId
           );
         }
       }
@@ -312,9 +162,7 @@ async function ingestTelegramMessage(msg, options = {}) {
                    WHEN fix_description IS NULL OR fix_description = '' THEN ?
                    ELSE fix_description || char(10) || ?
                  END,
-                 fixed_date = ?,
-                 fixed_time = ?,
-                 updated_at = datetime('now')
+                 fixed_date = ?, fixed_time = ?, updated_at = datetime('now')
              WHERE id = ?`
           ).run(text, text, zoned.date, fixTime, targetIssueId);
 
@@ -347,31 +195,15 @@ async function ingestTelegramMessage(msg, options = {}) {
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending Review', ?, ?, ?)`
         )
         .run(
-          issueCode,
-          reportingDate,
-          extracted.title,
-          chatId,
-          fields.finalGroupName,
-          fields.finalReporter,
-          msg.senderUsername || null,
-          msg.senderId ? String(msg.senderId) : null,
-          extracted.reason,
-          fields.finalRequestDate,
-          fields.finalRequestTime,
-          extracted.soReference,
-          fields.finalStatus,
-          fields.finalFixDesc,
-          fields.finalFixedDate,
-          fields.finalFixedTime,
-          text,
-          tgLink,
-          needsLinkReview,
-          isForwarded ? 1 : 0,
+          issueCode, reportingDate, extracted.title, chatId, fields.finalGroupName,
+          fields.finalReporter, msg.senderUsername || null, msg.senderId ? String(msg.senderId) : null,
+          extracted.reason, fields.finalRequestDate, fields.finalRequestTime, extracted.soReference,
+          fields.finalStatus, fields.finalFixDesc, fields.finalFixedDate, fields.finalFixedTime,
+          text, tgLink, needsLinkReview, isForwarded ? 1 : 0,
           unverifiedFields.length > 0 ? JSON.stringify(unverifiedFields) : null
         );
 
       targetIssueId = Number(insertRes.lastInsertRowid);
-
       tx.prepare(
         `INSERT INTO issue_updates (issue_id, update_type, summary, new_value, updated_by)
          VALUES (?, 'created', 'Issue collected from Telegram', 'New', ?)`
@@ -390,30 +222,17 @@ async function ingestTelegramMessage(msg, options = {}) {
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
-        chatId,
-        messageId,
-        msg.replyToMessageId ? Number(msg.replyToMessageId) : null,
-        msg.mediaGroupId ? String(msg.mediaGroupId) : null,
-        msg.senderId ? String(msg.senderId) : null,
-        senderName,
-        msg.senderUsername || null,
-        text,
-        zoned.isoUtc,
-        reportingDate,
-        isForwarded ? 1 : 0,
-        msg.forwardedFromName || null,
-        msg.forwardedFromChat || null,
+        chatId, messageId, msg.replyToMessageId ? Number(msg.replyToMessageId) : null,
+        msg.mediaGroupId ? String(msg.mediaGroupId) : null, msg.senderId ? String(msg.senderId) : null,
+        senderName, msg.senderUsername || null, text, zoned.isoUtc, reportingDate,
+        isForwarded ? 1 : 0, msg.forwardedFromName || null, msg.forwardedFromChat || null,
         forwardOrigDateInput ? toZonedParts(forwardOrigDateInput, tz).isoUtc : null,
         isForwarded ? toZonedParts(msgDateInput, tz).isoUtc : null,
-        targetIssueId,
-        messageRole,
-        msg.rawPayload ? JSON.stringify(msg.rawPayload) : null
+        targetIssueId, messageRole, msg.rawPayload ? JSON.stringify(msg.rawPayload) : null
       );
 
     const telegramMsgDbId = Number(msgInsert.lastInsertRowid);
-    const pendingAttIds = insertMessageAttachments(tx, targetIssueId, telegramMsgDbId, msg.photos || []);
-    attachmentIdsToDownload.push(...pendingAttIds);
-
+    attachmentIdsToDownload.push(...insertMessageAttachments(tx, targetIssueId, telegramMsgDbId, msg.photos || []));
     markReportUpdated(reportingDate, zoned.isoUtc);
 
     return {
@@ -431,16 +250,11 @@ async function ingestTelegramMessage(msg, options = {}) {
         await downloadAttachment(attId);
       }
     }
-
     const reactMode = getSetting('react_on_collect', 'on_approve');
     if (reactMode === 'on_collect' && getActiveBotToken() && result.issueId && result.action !== 'attached_media') {
       try {
         await callTelegramApiIPv4('setMessageReaction', {
-          json: {
-            chat_id: String(chatId),
-            message_id: Number(messageId),
-            reaction: [{ type: 'emoji', emoji: '❤️' }],
-          },
+          json: { chat_id: String(chatId), message_id: Number(messageId), reaction: [{ type: 'emoji', emoji: '❤️' }] },
         });
       } catch {
         // Ignore if group disables reactions
@@ -458,12 +272,7 @@ async function ingestTelegramMessage(msg, options = {}) {
     await runPostSaveNetwork();
   }
 
-  emitDashboardEvent('issue_ingested', {
-    action: result.action,
-    issueId: result.issueId,
-    reportingDate: result.reportingDate,
-  });
-
+  emitDashboardEvent('issue_ingested', { action: result.action, issueId: result.issueId, reportingDate: result.reportingDate });
   recordBotEvent({
     chatId,
     groupTitle: groupName,

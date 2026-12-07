@@ -81,6 +81,30 @@ function setBotState(next) {
   return botState;
 }
 
+const processedWebhookUpdates = new Set();
+
+function markAndCheckWebhookUpdateProcessed(updateId) {
+  if (updateId === undefined || updateId === null) return false;
+  const key = String(updateId);
+  if (processedWebhookUpdates.has(key)) return true;
+  processedWebhookUpdates.add(key);
+  if (processedWebhookUpdates.size > 300) {
+    const oldest = processedWebhookUpdates.values().next().value;
+    processedWebhookUpdates.delete(oldest);
+  }
+  return false;
+}
+
+function buildFallbackBotInfo(token) {
+  const botId = Number(String(token).split(':')[0]) || 0;
+  return {
+    id: botId,
+    is_bot: true,
+    first_name: botState.displayName || 'Bot',
+    username: botState.username || 'bot',
+  };
+}
+
 function getBotStatus() {
   return {
     ...botState,
@@ -97,5 +121,7 @@ module.exports = {
   recordBotEvent,
   getBotState,
   setBotState,
+  markAndCheckWebhookUpdateProcessed,
+  buildFallbackBotInfo,
   getBotStatus,
 };
