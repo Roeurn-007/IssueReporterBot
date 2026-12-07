@@ -3,7 +3,7 @@ services:
     name: tmeissue-reporter
     runtime: node
     plan: free
-    buildCommand: npm install && npm --prefix client install --include=dev && npm run client:build
+    buildCommand: npm install --omit=dev && npm --prefix client install --include=dev && npm run client:build && rm -rf client/node_modules
     startCommand: npm start
     healthCheckPath: /api/health
     envVars:
@@ -16,7 +16,7 @@ services:
       - key: ADMIN_PASSWORD
         sync: false
       - key: ADMIN_DISPLAY_NAME
-        value: xxx
+        value: Roeurn Rors
       - key: TELEGRAM_BOT_TOKEN
         sync: false
       - key: TELEGRAM_AUTHORIZED_GROUP_ID
