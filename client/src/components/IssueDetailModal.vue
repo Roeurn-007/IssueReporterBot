@@ -102,23 +102,31 @@ async function retryAttachment(attId) {
 }
 
 async function uploadImage(e, replaceAttachmentId = null) {
-  const file = e.target.files && e.target.files[0];
-  if (!file) return;
+  const files = Array.from(e.target.files || []);
+  if (files.length === 0) return;
   saving.value = true;
   error.value = '';
   successMsg.value = '';
   try {
     const fd = new FormData();
-    fd.append('image', file);
     if (replaceAttachmentId) {
+      fd.append('image', files[0]);
       fd.append('replaceAttachmentId', String(replaceAttachmentId));
+    } else {
+      for (const f of files) {
+        fd.append('images', f);
+      }
     }
     await apiFetch(`/issues/${props.issueId}/attachments`, {
       method: 'POST',
       body: fd,
     });
     await loadIssue({ preserveForm: true });
-    successMsg.value = replaceAttachmentId ? 'Screenshot replaced.' : 'Screenshot uploaded.';
+    successMsg.value = replaceAttachmentId
+      ? 'Screenshot replaced.'
+      : files.length > 1
+      ? `Uploaded ${files.length} screenshots.`
+      : 'Screenshot uploaded.';
     emit('updated');
   } catch (err) {
     error.value = err.message;
@@ -226,8 +234,8 @@ async function deleteAttachment(attId) {
                 class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100"
               >
                 <Upload class="h-3.5 w-3.5" />
-                <span>Upload / Add Image</span>
-                <input type="file" accept="image/*" @change="uploadImage($event, null)" class="hidden" />
+                <span>Upload / Add Images</span>
+                <input type="file" multiple accept="image/*" @change="uploadImage($event, null)" class="hidden" />
               </label>
             </div>
             <div v-if="!issue.attachments || issue.attachments.length === 0" class="mt-2 rounded-xl border border-dashed border-slate-200 bg-slate-50 p-4 text-center text-xs text-slate-400">

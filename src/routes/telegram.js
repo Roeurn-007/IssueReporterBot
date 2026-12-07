@@ -151,35 +151,53 @@ router.delete('/groups/:id', (req, res) => {
 /**
  * Manual / forwarded Telegram message ingestion endpoint (supports image upload + optional send to Telegram group).
  */
-router.post('/ingest-manual', upload.single('image'), async (req, res) => {
+const manualUpload = upload.fields([
+  { name: 'image', maxCount: 10 },
+  { name: 'images', maxCount: 10 },
+]);
+
+router.post('/ingest-manual', manualUpload, async (req, res) => {
   try {
     const payload = req.body || {};
     if (!payload.chatId) {
       return res.status(400).json({ error: 'chatId is required' });
     }
 
+    const files = [
+      ...(Array.isArray(req.files?.images) ? req.files.images : []),
+      ...(Array.isArray(req.files?.image) ? req.files.image : []),
+      ...(req.file ? [req.file] : []),
+    ];
+
     const sendToGroup = payload.sendToTelegram === true || payload.sendToTelegram === 'true';
-    const localImagePath = req.file ? req.file.path : null;
     let messageId = payload.messageId ? Number(payload.messageId) : Math.floor(Date.now() / 1000);
     let sentToTelegram = false;
 
     if (sendToGroup) {
-      const sent = await sendToTelegramGroup(payload.chatId, payload.text || '', localImagePath);
-      if (sent && sent.message_id) {
-        messageId = sent.message_id;
-        sentToTelegram = true;
+      if (files.length > 0) {
+        for (let idx = 0; idx < files.length; idx += 1) {
+          const sent = await sendToTelegramGroup(payload.chatId, idx === 0 ? payload.text || '' : '', files[idx].path);
+          if (idx === 0 && sent && sent.message_id) {
+            messageId = sent.message_id;
+            sentToTelegram = true;
+          }
+        }
+      } else {
+        const sent = await sendToTelegramGroup(payload.chatId, payload.text || '', null);
+        if (sent && sent.message_id) {
+          messageId = sent.message_id;
+          sentToTelegram = true;
+        }
       }
     }
 
-    const photos = localImagePath
-      ? [
-          {
-            localPath: localImagePath,
-            fileName: req.file.filename,
-            mimeType: req.file.mimetype,
-            fileSize: req.file.size,
-          },
-        ]
+    const photos = files.length > 0
+      ? files.map((f) => ({
+          localPath: f.path,
+          fileName: f.filename,
+          mimeType: f.mimetype,
+          fileSize: f.size,
+        }))
       : payload.photos || [];
 
     const result = await ingestTelegramMessage(

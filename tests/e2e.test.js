@@ -966,4 +966,55 @@ test('Phase 13 Complete Daily Workflow (Tests 1-8)', async (t) => {
       body: JSON.stringify({ auto_approve_collected: 'false' }),
     });
   });
+
+  await t.test('Test 21: Web Multi-Image Upload on Issue Attachments & Manual Ingestion', async () => {
+    // 1. Multi-image upload via POST /api/issues/:id/attachments
+    const createRes = await api('/api/issues', {
+      method: 'POST',
+      body: JSON.stringify({
+        reporting_date: '2026-12-08',
+        title: 'Issue for multi-image upload test',
+        reason: 'Attach multiple screenshots at once',
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const targetId = createRes.data.issue.id;
+
+    const fdAtt = new FormData();
+    fdAtt.append('images', new Blob([SAMPLE_PNG], { type: 'image/png' }), 'shot_a.png');
+    fdAtt.append('images', new Blob([SAMPLE_PNG], { type: 'image/png' }), 'shot_b.png');
+    fdAtt.append('images', new Blob([SAMPLE_PNG], { type: 'image/png' }), 'shot_c.png');
+
+    const attRes = await fetch(`${baseUrl}/api/issues/${targetId}/attachments`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${authToken}` },
+      body: fdAtt,
+    });
+    assert.equal(attRes.status, 201);
+    const attBody = await attRes.json();
+    assert.equal(attBody.attachments.length, 3);
+
+    const fetchedIssue = await api(`/api/issues/${targetId}`);
+    assert.equal(fetchedIssue.data.issue.attachments.length, 3);
+
+    // 2. Multi-image upload via POST /api/telegram/ingest-manual
+    const fdManual = new FormData();
+    fdManual.append('chatId', '-100111');
+    fdManual.append('groupTitle', 'ERP Support');
+    fdManual.append('senderName', 'Tester');
+    fdManual.append('sendToTelegram', 'false');
+    fdManual.append('text', 'Ford Cashier, Tester, 11:30AM,\n\nMulti-image manual test\n\nNot yet fix');
+    fdManual.append('images', new Blob([SAMPLE_PNG], { type: 'image/png' }), 'man_1.png');
+    fdManual.append('images', new Blob([SAMPLE_PNG], { type: 'image/png' }), 'man_2.png');
+
+    const manRes = await fetch(`${baseUrl}/api/telegram/ingest-manual`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${authToken}` },
+      body: fdManual,
+    });
+    assert.equal(manRes.status, 201);
+    const manBody = await manRes.json();
+    const manIssue = await api(`/api/issues/${manBody.result.issueId}`);
+    assert.equal(manIssue.data.issue.attachments.length, 2);
+  });
 });

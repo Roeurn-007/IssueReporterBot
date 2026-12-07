@@ -10,7 +10,7 @@ const props = defineProps({
 const emit = defineEmits(['notify', 'refresh-view']);
 
 const manualMsg = ref({ chatId: '', groupTitle: 'ERP Support', senderName: 'Staff User', text: '', sendToTelegram: true });
-const manualImageFile = ref(null);
+const manualImageFiles = ref([]);
 const manualFileInputRef = ref(null);
 const sendingManual = ref(false);
 
@@ -27,7 +27,7 @@ watch(
 );
 
 function onManualImageChange(e) {
-  manualImageFile.value = (e.target.files && e.target.files[0]) || null;
+  manualImageFiles.value = Array.from(e.target.files || []);
 }
 
 function onSelectManualGroup(e) {
@@ -43,7 +43,7 @@ async function sendManualTestMessage() {
     emit('notify', 'Please select an authorized group or enter a Chat ID.', 'error');
     return;
   }
-  if (!manualMsg.value.text.trim() && !manualImageFile.value) {
+  if (!manualMsg.value.text.trim() && manualImageFiles.value.length === 0) {
     emit('notify', 'Please enter message text or upload a screenshot image.', 'error');
     return;
   }
@@ -57,12 +57,12 @@ async function sendManualTestMessage() {
     fd.append('text', manualMsg.value.text);
     fd.append('isForwarded', 'false');
     fd.append('sendToTelegram', manualMsg.value.sendToTelegram ? 'true' : 'false');
-    if (manualImageFile.value) {
-      fd.append('image', manualImageFile.value);
+    for (const file of manualImageFiles.value) {
+      fd.append('images', file);
     }
     const res = await apiFetch('/telegram/ingest-manual', { method: 'POST', body: fd });
     manualMsg.value.text = '';
-    manualImageFile.value = null;
+    manualImageFiles.value = [];
     if (manualFileInputRef.value) manualFileInputRef.value.value = '';
     emit('notify', res.sentToTelegram ? "Sent to Telegram group and saved to Today's Report" : "Message saved to Today's Report");
     emit('refresh-view');
@@ -96,8 +96,16 @@ async function sendManualTestMessage() {
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div class="flex flex-wrap items-center gap-4">
           <label class="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-dashed border-slate-300 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100">
-            <span>{{ manualImageFile ? manualImageFile.name : 'Upload Screenshot Image...' }}</span>
-            <input ref="manualFileInputRef" type="file" accept="image/*" @change="onManualImageChange" class="hidden" />
+            <span>
+              {{
+                manualImageFiles.length > 1
+                  ? `${manualImageFiles.length} images selected`
+                  : manualImageFiles.length === 1
+                  ? manualImageFiles[0].name
+                  : 'Upload Screenshot Images...'
+              }}
+            </span>
+            <input ref="manualFileInputRef" type="file" multiple accept="image/*" @change="onManualImageChange" class="hidden" />
           </label>
           <label class="inline-flex items-center gap-2 text-xs text-slate-700">
             <input type="checkbox" v-model="manualMsg.sendToTelegram" class="rounded border-slate-300" />
