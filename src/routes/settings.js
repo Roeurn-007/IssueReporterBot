@@ -37,6 +37,7 @@ router.put('/', (req, res) => {
     'collection_end_time',
     'collection_days',
     'collection_enabled',
+    'auto_approve_collected',
     'react_on_collect',
     'require_image_for_issue',
     'auto_export_enabled',

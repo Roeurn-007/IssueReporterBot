@@ -874,4 +874,96 @@ test('Phase 13 Complete Daily Workflow (Tests 1-8)', async (t) => {
     assert.ok(grpRes.data.groups.some((g) => g.chat_id === '-100701' && g.title === 'Group One'));
     assert.ok(grpRes.data.groups.some((g) => g.chat_id === '-100702' && g.title === 'Group Two'));
   });
+
+  await t.test('Test 20: One-Click Approve All Endpoint & Auto-Approve Collected Setting', async () => {
+    const tuesdayEpoch = Math.floor(Date.parse('2026-12-08T03:00:00Z') / 1000);
+    await api('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify({ auto_approve_collected: 'false', require_image_for_issue: 'false' }),
+    });
+
+    const pending1 = await ingestTelegramMessage(
+      {
+        chatId: '-100111',
+        groupTitle: 'ERP Sales Support',
+        messageId: 2001,
+        senderName: 'Dara',
+        text: 'First pending issue on Tuesday',
+        date: tuesdayEpoch,
+      },
+      { skipDownload: true }
+    );
+    const pending2 = await ingestTelegramMessage(
+      {
+        chatId: '-100111',
+        groupTitle: 'ERP Sales Support',
+        messageId: 2002,
+        senderName: 'Bora',
+        text: 'Second pending issue on Tuesday',
+        date: tuesdayEpoch + 30,
+      },
+      { skipDownload: true }
+    );
+
+    const beforeDay = await api('/api/reports/2026-12-08');
+    assert.equal(beforeDay.data.summary.stats.pendingReview, 2);
+
+    // One-click Approve Selected (partial)
+    const selectiveRes = await api('/api/reports/2026-12-08/approve-all', {
+      method: 'POST',
+      body: JSON.stringify({ issueIds: [pending1.issueId] }),
+    });
+    assert.equal(selectiveRes.status, 200);
+    assert.equal(selectiveRes.data.approvedCount, 1);
+
+    // One-click Approve All remaining pending issues
+    const approveAllRes = await api('/api/reports/2026-12-08/approve-all', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+    assert.equal(approveAllRes.status, 200);
+    assert.equal(approveAllRes.data.approvedCount, 1);
+    assert.deepEqual(approveAllRes.data.issueIds, [pending2.issueId]);
+
+    const afterApproveDay = await api('/api/reports/2026-12-08');
+    assert.equal(afterApproveDay.data.summary.stats.pendingReview, 0);
+    assert.equal(afterApproveDay.data.summary.stats.approved, 2);
+
+    // Enable Auto-Approve Collected Issues setting
+    await api('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify({ auto_approve_collected: 'true' }),
+    });
+
+    const autoRes = await ingestTelegramMessage(
+      {
+        chatId: '-100111',
+        groupTitle: 'ERP Sales Support',
+        messageId: 2003,
+        senderName: 'Vanna',
+        text: 'Auto-approved incoming Telegram issue',
+        date: tuesdayEpoch + 60,
+      },
+      { skipDownload: true }
+    );
+    const autoIssue = await api(`/api/issues/${autoRes.issueId}`);
+    assert.equal(autoIssue.data.issue.review_status, 'Approved');
+
+    const manualAutoRes = await api('/api/issues', {
+      method: 'POST',
+      body: JSON.stringify({
+        reporting_date: '2026-12-08',
+        title: 'Manual entry when auto-approve enabled',
+        reason: 'Testing auto-approve default on POST /api/issues',
+      }),
+    });
+    assert.equal(manualAutoRes.status, 201);
+    assert.equal(manualAutoRes.data.issue.review_status, 'Approved');
+
+    // Reset back to default
+    await api('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify({ auto_approve_collected: 'false' }),
+    });
+  });
 });

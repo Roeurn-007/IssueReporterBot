@@ -182,6 +182,8 @@ async function ingestTelegramMessage(msg, options = {}) {
       const issueCode = generateIssueCode(tx, reportingDate);
       const tgLink = buildTelegramLink(chatId, messageId, msg.groupUsername);
       const fields = buildResolvedIssueFields({ extracted, msg, groupName, senderName, isForwarded, zoned });
+      const autoApprove = getSetting('auto_approve_collected', 'false') === 'true';
+      const initialReviewStatus = autoApprove ? 'Approved' : 'Pending Review';
 
       const insertRes = tx
         .prepare(
@@ -192,22 +194,27 @@ async function ingestTelegramMessage(msg, options = {}) {
             status, fix_description, fixed_date, fixed_time,
             original_message, telegram_message_link,
             review_status, needs_link_review, is_forwarded, unverified_fields
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending Review', ?, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           issueCode, reportingDate, extracted.title, chatId, fields.finalGroupName,
           fields.finalReporter, msg.senderUsername || null, msg.senderId ? String(msg.senderId) : null,
           extracted.reason, fields.finalRequestDate, fields.finalRequestTime, extracted.soReference,
           fields.finalStatus, fields.finalFixDesc, fields.finalFixedDate, fields.finalFixedTime,
-          text, tgLink, needsLinkReview, isForwarded ? 1 : 0,
+          text, tgLink, initialReviewStatus, needsLinkReview, isForwarded ? 1 : 0,
           unverifiedFields.length > 0 ? JSON.stringify(unverifiedFields) : null
         );
 
       targetIssueId = Number(insertRes.lastInsertRowid);
       tx.prepare(
         `INSERT INTO issue_updates (issue_id, update_type, summary, new_value, updated_by)
-         VALUES (?, 'created', 'Issue collected from Telegram', 'New', ?)`
-      ).run(targetIssueId, senderName);
+         VALUES (?, 'created', ?, ?, ?)`
+      ).run(
+        targetIssueId,
+        autoApprove ? 'Issue collected from Telegram (Auto-Approved)' : 'Issue collected from Telegram',
+        'New',
+        senderName
+      );
     }
 
     const msgInsert = tx
@@ -251,7 +258,11 @@ async function ingestTelegramMessage(msg, options = {}) {
       }
     }
     const reactMode = getSetting('react_on_collect', 'on_approve');
-    if (reactMode === 'on_collect' && getActiveBotToken() && result.issueId && result.action !== 'attached_media') {
+    const autoApprove = getSetting('auto_approve_collected', 'false') === 'true';
+    const shouldReact =
+      reactMode === 'on_collect' ||
+      (result.action === 'created' && autoApprove && (reactMode === 'on_approve' || reactMode === 'true'));
+    if (shouldReact && getActiveBotToken() && result.issueId && result.action !== 'attached_media') {
       try {
         await callTelegramApiIPv4('setMessageReaction', {
           json: { chat_id: String(chatId), message_id: Number(messageId), reaction: [{ type: 'emoji', emoji: '❤️' }] },

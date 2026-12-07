@@ -243,6 +243,7 @@ function seedDefaults(db, config) {
     collection_end_time: '23:59',
     collection_days: 'mon_fri',
     collection_enabled: 'true',
+    auto_approve_collected: 'false',
     react_on_collect: 'on_collect',
     require_image_for_issue: 'true',
     auto_export_enabled: 'true',

@@ -157,6 +157,13 @@ async function createAdmin() {
           </select>
         </div>
         <div>
+          <label class="block text-xs font-semibold text-slate-700">Auto-Approve Collected Issues</label>
+          <select v-model="settings.auto_approve_collected" class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm">
+            <option value="false">No (Manual approval)</option>
+            <option value="true">Yes (Auto-approve new issues)</option>
+          </select>
+        </div>
+        <div>
           <label class="block text-xs font-semibold text-slate-700">Bot Heart Reaction (❤️)</label>
           <select v-model="settings.react_on_collect" class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm">
             <option value="on_approve">Auto react ❤️ when Approved</option>

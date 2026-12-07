@@ -1,17 +1,18 @@
 const express = require('express');
 const fs = require('fs');
 const { requireAuth } = require('../middleware/auth');
-const { getDb } = require('../db/database');
+const { getDb, withTransaction } = require('../db/database');
 const { getTodayReportingDate } = require('../utils/timezone');
 const {
   getTimezone,
+  getSetting,
   listDailyReports,
   getDailySummary,
 } = require('../services/dailyReportService');
 const { getIssuesForExport, generateWordReport } = require('../services/docxExporter');
 const { generateExcelReport } = require('../services/excelExporter');
 const { generatePdfReport } = require('../services/pdfExporter');
-const { sendDocumentToTelegramGroup } = require('../services/telegramBot');
+const { sendDocumentToTelegramGroup, reactHeartToIssues } = require('../services/telegramBot');
 const { emitDashboardEvent } = require('../services/eventBus');
 
 const router = express.Router();
@@ -251,6 +252,65 @@ router.post('/:date/export/pdf', async (req, res) => {
   } catch (err) {
     res.status(500).json({ error: err.message || 'Failed to generate PDF report' });
   }
+});
+
+router.post('/:date/approve-all', async (req, res) => {
+  const dateStr = req.params.date;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+    return res.status(400).json({ error: 'Invalid date format (expected YYYY-MM-DD)' });
+  }
+
+  const rawIds = Array.isArray(req.body?.issueIds) ? req.body.issueIds.map(Number).filter(Boolean) : null;
+  const adminName = req.admin.display_name || req.admin.username;
+
+  const approvedIds = withTransaction((tx) => {
+    const pendingRows = rawIds && rawIds.length > 0
+      ? tx
+          .prepare(
+            `SELECT id, review_status FROM issues
+             WHERE reporting_date = ? AND review_status = 'Pending Review'
+               AND id IN (${rawIds.map(() => '?').join(',')})`
+          )
+          .all(dateStr, ...rawIds)
+      : tx
+          .prepare(
+            `SELECT id, review_status FROM issues
+             WHERE reporting_date = ? AND review_status = 'Pending Review'`
+          )
+          .all(dateStr);
+
+    if (pendingRows.length === 0) return [];
+
+    const updateIssue = tx.prepare(
+      `UPDATE issues
+       SET review_status = 'Approved',
+           needs_link_review = 0,
+           updated_at = datetime('now')
+       WHERE id = ?`
+    );
+    const insertUpdate = tx.prepare(
+      `INSERT INTO issue_updates (issue_id, update_type, summary, previous_value, new_value, updated_by)
+       VALUES (?, 'review', 'Batch approved all pending issues', ?, 'Approved', ?)`
+    );
+
+    const ids = [];
+    for (const row of pendingRows) {
+      updateIssue.run(row.id);
+      insertUpdate.run(row.id, row.review_status, adminName);
+      ids.push(row.id);
+    }
+    return ids;
+  });
+
+  if (approvedIds.length > 0) {
+    const reactMode = getSetting('react_on_collect', 'on_approve');
+    if (reactMode === 'on_approve' || reactMode === 'true') {
+      await reactHeartToIssues(approvedIds);
+    }
+    emitDashboardEvent('issue_reviewed', { reportingDate: dateStr, reviewStatus: 'Approved', issueIds: approvedIds });
+  }
+
+  res.json({ approvedCount: approvedIds.length, issueIds: approvedIds });
 });
 
 module.exports = router;

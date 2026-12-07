@@ -1,5 +1,5 @@
 <script setup>
-import { Search, Eye, EyeOff, Trash2 } from 'lucide-vue-next';
+import { Search, Eye, EyeOff, Trash2, Check } from 'lucide-vue-next';
 
 defineProps({
   stats: { type: Object, required: true },
@@ -20,6 +20,7 @@ const emit = defineEmits([
   'update:filterGroup',
   'update:showHiddenIssues',
   'clear-selection',
+  'approve-selected',
   'delete-selected',
 ]);
 </script>
@@ -89,11 +90,14 @@ const emit = defineEmits([
     </div>
   </div>
 
-  <div v-if="selectedCount > 0 && !isReadOnlyDay" class="flex items-center justify-between rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5">
-    <span class="text-sm font-medium text-rose-900">{{ selectedCount }} issue(s) selected</span>
+  <div v-if="selectedCount > 0 && !isReadOnlyDay" class="flex items-center justify-between rounded-xl border border-slate-200 bg-slate-100 px-4 py-2.5">
+    <span class="text-sm font-medium text-slate-900">{{ selectedCount }} issue(s) selected</span>
     <div class="flex items-center gap-2">
-      <button @click="emit('clear-selection')" class="rounded-lg border border-rose-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50">
+      <button @click="emit('clear-selection')" class="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50">
         Clear Selection
+      </button>
+      <button @click="emit('approve-selected')" class="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700">
+        <Check class="h-3.5 w-3.5" /> Approve Selected ({{ selectedCount }})
       </button>
       <button @click="emit('delete-selected')" class="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-700">
         <Trash2 class="h-3.5 w-3.5" /> Delete Selected ({{ selectedCount }})

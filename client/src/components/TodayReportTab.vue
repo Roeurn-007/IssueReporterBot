@@ -1,6 +1,6 @@
 <script setup>
 import { ref, computed, watch } from 'vue';
-import { Plus, Eye, Lock, Unlock, Trash2 } from 'lucide-vue-next';
+import { Plus, Eye, Lock, Unlock, Trash2, CheckCheck } from 'lucide-vue-next';
 import { apiFetch, getAuthFileUrl } from '../api';
 import LiveClockBadge from './LiveClockBadge.vue';
 import TodayFilterBar from './TodayFilterBar.vue';
@@ -30,6 +30,7 @@ const filterGroup = ref('');
 const showHiddenIssues = ref(false);
 const historicalEditUnlocked = ref(false);
 const selectedIssueIds = ref([]);
+const approvingAll = ref(false);
 
 watch(
   () => props.activeDayData?.summary?.reportingDate,
@@ -103,6 +104,29 @@ async function quickApprove(issueId) {
   });
   emit('notify', 'Issue approved & reacted ❤️');
   emit('refresh');
+}
+
+async function approveIssuesBatch(issueIds = null) {
+  const dateStr = props.activeDayData?.summary?.reportingDate;
+  if (!dateStr || approvingAll.value) return;
+  approvingAll.value = true;
+  try {
+    const res = await apiFetch(`/reports/${dateStr}/approve-all`, {
+      method: 'POST',
+      body: JSON.stringify(issueIds ? { issueIds } : {}),
+    });
+    selectedIssueIds.value = [];
+    if (res.approvedCount > 0) {
+      emit('notify', `Approved ${res.approvedCount} issue(s) ❤️`);
+    } else {
+      emit('notify', 'No pending issues needed approval');
+    }
+    emit('refresh');
+  } catch (err) {
+    emit('notify', err.message || 'Failed to approve issues', 'error');
+  } finally {
+    approvingAll.value = false;
+  }
 }
 
 function deleteSelectedIssues() {
@@ -219,6 +243,15 @@ function statusBadgeClass(status) {
           <component :is="historicalEditUnlocked ? Unlock : Lock" class="h-3.5 w-3.5" />
           {{ historicalEditUnlocked ? 'Lock Edits' : 'Unlock to Edit' }}
         </button>
+        <button
+          v-if="!isReadOnlyDay && activeDayData.summary.stats.pendingReview > 0"
+          @click="approveIssuesBatch()"
+          :disabled="approvingAll"
+          class="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-sm font-semibold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-50"
+        >
+          <CheckCheck class="h-4 w-4" />
+          {{ approvingAll ? 'Approving...' : `Approve All (${activeDayData.summary.stats.pendingReview})` }}
+        </button>
         <button @click="emit('open-add')" class="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50">
           <Plus class="h-4 w-4" /> Add Issue
         </button>
@@ -239,6 +272,7 @@ function statusBadgeClass(status) {
       :selected-count="selectedIssueIds.length"
       :is-read-only-day="isReadOnlyDay"
       @clear-selection="selectedIssueIds = []"
+      @approve-selected="approveIssuesBatch([...selectedIssueIds])"
       @delete-selected="deleteSelectedIssues"
     />
 

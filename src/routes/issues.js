@@ -137,7 +137,9 @@ router.post('/', upload.array('screenshots', 10), (req, res) => {
           body.fixed_date || null,
           body.fixed_time || null,
           body.original_message || body.reason || title,
-          ALLOWED_REVIEW_STATUSES.includes(body.review_status) ? body.review_status : 'Pending Review'
+          ALLOWED_REVIEW_STATUSES.includes(body.review_status)
+            ? body.review_status
+            : (getSetting('auto_approve_collected', 'false') === 'true' ? 'Approved' : 'Pending Review')
         );
 
       const issueId = Number(ins.lastInsertRowid);
