@@ -1,6 +1,6 @@
 <script setup>
 import { ref, watch } from 'vue';
-import { X, Check, Ban, Copy, RefreshCw, ExternalLink, Clock, Heart } from 'lucide-vue-next';
+import { X, Check, Ban, Copy, RefreshCw, ExternalLink, Clock, Heart, Upload, Trash2 } from 'lucide-vue-next';
 import { apiFetch, getAuthFileUrl } from '../api';
 
 const props = defineProps({
@@ -100,6 +100,48 @@ async function retryAttachment(attId) {
     error.value = err.message;
   }
 }
+
+async function uploadImage(e, replaceAttachmentId = null) {
+  const file = e.target.files && e.target.files[0];
+  if (!file) return;
+  saving.value = true;
+  error.value = '';
+  successMsg.value = '';
+  try {
+    const fd = new FormData();
+    fd.append('image', file);
+    if (replaceAttachmentId) {
+      fd.append('replaceAttachmentId', String(replaceAttachmentId));
+    }
+    await apiFetch(`/issues/${props.issueId}/attachments`, {
+      method: 'POST',
+      body: fd,
+    });
+    await loadIssue();
+    successMsg.value = replaceAttachmentId ? 'Screenshot replaced.' : 'Screenshot uploaded.';
+    emit('updated');
+  } catch (err) {
+    error.value = err.message;
+  } finally {
+    e.target.value = '';
+    saving.value = false;
+  }
+}
+
+async function deleteAttachment(attId) {
+  saving.value = true;
+  error.value = '';
+  try {
+    await apiFetch(`/issues/${props.issueId}/attachments/${attId}`, { method: 'DELETE' });
+    await loadIssue();
+    successMsg.value = 'Screenshot removed.';
+    emit('updated');
+  } catch (err) {
+    error.value = err.message;
+  } finally {
+    saving.value = false;
+  }
+}
 </script>
 
 <template>
@@ -173,13 +215,26 @@ async function retryAttachment(attId) {
             </div>
           </div>
 
-          <!-- Screenshots (Prominent at top if present) -->
-          <div v-if="issue.attachments && issue.attachments.length > 0">
-            <label class="block text-xs font-semibold uppercase tracking-wider text-slate-500">
-              Screenshot ({{ issue.attachments.length }})
-            </label>
-            <div class="mt-2 grid gap-3 sm:grid-cols-2">
-              <div v-for="att in issue.attachments" :key="att.id" class="overflow-hidden rounded-xl border border-slate-200 bg-slate-50 p-2">
+          <!-- Screenshots (Always accessible so user can upload or replace image) -->
+          <div>
+            <div class="flex items-center justify-between">
+              <label class="block text-xs font-semibold uppercase tracking-wider text-slate-500">
+                Screenshot ({{ issue.attachments?.length || 0 }})
+              </label>
+              <label
+                v-if="!readOnly"
+                class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100"
+              >
+                <Upload class="h-3.5 w-3.5" />
+                <span>Upload / Add Image</span>
+                <input type="file" accept="image/*" @change="uploadImage($event, null)" class="hidden" />
+              </label>
+            </div>
+            <div v-if="!issue.attachments || issue.attachments.length === 0" class="mt-2 rounded-xl border border-dashed border-slate-200 bg-slate-50 p-4 text-center text-xs text-slate-400">
+              No screenshots attached yet.
+            </div>
+            <div v-else class="mt-2 grid gap-3 sm:grid-cols-2">
+              <div v-for="att in issue.attachments" :key="att.id" class="overflow-hidden rounded-xl border border-slate-200 bg-slate-50 p-2 space-y-2">
                 <template v-if="att.download_status === 'downloaded'">
                   <a :href="getAuthFileUrl(`/issues/attachments/${att.id}/file`)" target="_blank" title="Click to open full size">
                     <img
@@ -196,6 +251,19 @@ async function retryAttachment(attId) {
                     class="inline-flex items-center gap-1 rounded bg-slate-800 px-2.5 py-1 text-xs text-white hover:bg-slate-700"
                   >
                     <RefreshCw class="h-3 w-3" /> Retry Download
+                  </button>
+                </div>
+                <div v-if="!readOnly" class="flex items-center justify-end gap-2 pt-1">
+                  <label class="inline-flex cursor-pointer items-center gap-1 rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100">
+                    <Upload class="h-3 w-3" /> Change Image
+                    <input type="file" accept="image/*" @change="uploadImage($event, att.id)" class="hidden" />
+                  </label>
+                  <button
+                    @click="deleteAttachment(att.id)"
+                    :disabled="saving"
+                    class="inline-flex items-center gap-1 rounded bg-rose-50 px-2.5 py-1 text-xs font-medium text-rose-600 hover:bg-rose-100"
+                  >
+                    <Trash2 class="h-3 w-3" /> Remove
                   </button>
                 </div>
               </div>

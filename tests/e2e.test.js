@@ -524,7 +524,8 @@ test('Phase 13 Complete Daily Workflow (Tests 1-8)', async (t) => {
     const fetched = await api(`/api/issues/${res.issueId}`);
     assert.equal(fetched.data.issue.group_name, 'Inventory Costing Team');
     assert.equal(fetched.data.issue.reported_by, 'Sophalmonineath Mai');
-    assert.equal(fetched.data.issue.request_time, 'Thursday 5:33PM');
+    assert.equal(fetched.data.issue.request_date, '2026-12-03');
+    assert.equal(fetched.data.issue.request_time, '5:33PM');
     assert.equal(
       fetched.data.issue.reason,
       'Ask for support on this PV. Once user register the payment, they add one more line of GL bank. So it created one more line of bank in journal entry.'
@@ -532,7 +533,7 @@ test('Phase 13 Complete Daily Workflow (Tests 1-8)', async (t) => {
     assert.equal(fetched.data.issue.status, 'Pending');
     assert.equal(fetched.data.issue.fixed_time, '3:30PM');
 
-    // Verify export formatting: Thursday 5:33PM stays as-is, while 11:46 AM gets today's date
+    // Verify export formatting: Thursday on Dec 4 resolves back to 2026-12-03 5:33PM, while 11:46 AM gets 2026-12-04
     const res2 = await ingestTelegramMessage(
       {
         chatId: '-100111',
@@ -548,7 +549,7 @@ test('Phase 13 Complete Daily Workflow (Tests 1-8)', async (t) => {
     const exportedList = getIssuesForExport('2026-12-04', { includePendingReview: true });
     const thursRow = exportedList.find((i) => i.id === res.issueId);
     const monivongRow = exportedList.find((i) => i.id === res2.issueId);
-    assert.equal(thursRow.request_date_display, 'Thursday 5:33PM');
+    assert.equal(thursRow.request_date_display, '2026-12-03 5:33PM');
     assert.equal(monivongRow.request_date_display, '2026-12-04 11:46 AM');
     assert.equal(monivongRow.solve_time_display, '2026-12-04 2:30PM');
   });
@@ -588,5 +589,94 @@ test('Phase 13 Complete Daily Workflow (Tests 1-8)', async (t) => {
     assert.equal(fetched.data.issue.is_forwarded, false);
     assert.equal(fetched.data.issue.attachments.length, 1);
     assert.equal(fetched.data.issue.attachments[0].download_status, 'downloaded');
+  });
+
+  await t.test('Test 17: Back-dated Weekday (Saturday -> 2026-12-05), Spaced Time (9: 35AM), Edited Image/Text & Web Replace', async () => {
+    await api('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify({ collection_days: 'mon_fri', require_image_for_issue: 'true' }),
+    });
+
+    // Monday 2026-12-07 09:00 ICT = 2026-12-07T02:00:00Z
+    const mondayEpoch = Math.floor(Date.parse('2026-12-07T02:00:00Z') / 1000);
+    const img1Path = path.join(process.env.SCREENSHOTS_DIR, 'mon_img1.png');
+    const img2Path = path.join(process.env.SCREENSHOTS_DIR, 'mon_img2.png');
+    fs.writeFileSync(img1Path, SAMPLE_PNG);
+    fs.writeFileSync(img2Path, SAMPLE_PNG);
+
+    // 1. "(Ford Cashier , RMAC Siem Reap, Saturday, 3:42PM,)" on Monday 2026-12-07 -> Request Date = 2026-12-05 3:42PM
+    const satBackRes = await ingestTelegramMessage(
+      {
+        chatId: '-100111',
+        groupTitle: 'ERP Sales Support',
+        messageId: 1701,
+        senderId: '701',
+        senderName: 'Siem Reap',
+        text: 'Ford Cashier , RMAC Siem Reap, Saturday, 3:42PM,\n\nCannot print receipt.\n\nNot yet fix',
+        date: mondayEpoch,
+        photos: [{ localPath: img1Path, fileUniqueId: 'uniq_1', fileName: 'mon_img1.png', mimeType: 'image/png', fileSize: SAMPLE_PNG.length }],
+      },
+      { skipDownload: true }
+    );
+    assert.equal(satBackRes.action, 'created');
+    assert.equal(satBackRes.reportingDate, '2026-12-07');
+
+    const satIssue = await api(`/api/issues/${satBackRes.issueId}`);
+    assert.equal(satIssue.data.issue.group_name, 'Ford Cashier');
+    assert.equal(satIssue.data.issue.reported_by, 'RMAC Siem Reap');
+    assert.equal(satIssue.data.issue.request_date, '2026-12-05');
+    assert.equal(satIssue.data.issue.request_time, '3:42PM');
+
+    // 2. Spaced time "9: 35AM" uses today's date (2026-12-07 9:35AM)
+    const spacedRes = await ingestTelegramMessage(
+      {
+        chatId: '-100111',
+        groupTitle: 'ERP Sales Support',
+        messageId: 1702,
+        senderId: '702',
+        senderName: 'Staff',
+        text: 'Ford After Sale, Staff A, 9: 35AM,\n\nCheck delivery order.\n\nNot yet fix',
+        date: mondayEpoch + 120,
+        photos: [{ localPath: img1Path, fileUniqueId: 'uniq_2', fileName: 'mon_img1.png', mimeType: 'image/png', fileSize: SAMPLE_PNG.length }],
+      },
+      { skipDownload: true }
+    );
+    const spacedIssue = await api(`/api/issues/${spacedRes.issueId}`);
+    assert.equal(spacedIssue.data.issue.request_date, '2026-12-07');
+    assert.equal(spacedIssue.data.issue.request_time, '9:35AM');
+
+    // 3. Edit Telegram message #1701 with BOTH new image and new text ("Fixed 4:00PM")
+    const editRes = await handleEditedTelegramMessage(
+      {
+        chatId: '-100111',
+        messageId: 1701,
+        senderName: 'Siem Reap',
+        text: 'Ford Cashier , RMAC Siem Reap, Saturday, 3:42PM,\n\nCannot print receipt (updated text).\n\nFixed 4:00PM',
+        date: mondayEpoch + 300,
+        photos: [{ localPath: img2Path, fileUniqueId: 'uniq_1_edited', fileName: 'mon_img2.png', mimeType: 'image/png', fileSize: SAMPLE_PNG.length }],
+      },
+      { skipDownload: true }
+    );
+    assert.equal(editRes.action, 'edited');
+    const afterTgEdit = await api(`/api/issues/${satBackRes.issueId}`);
+    assert.equal(afterTgEdit.data.issue.status, 'Fixed');
+    assert.equal(afterTgEdit.data.issue.fixed_time, '4:00PM');
+    assert.equal(afterTgEdit.data.issue.reason, 'Cannot print receipt (updated text).');
+    assert.equal(afterTgEdit.data.issue.attachments[0].telegram_file_unique_id, 'uniq_1_edited');
+
+    // 4. Replace image directly from Web endpoint POST /api/issues/:id/attachments
+    const oldAttId = afterTgEdit.data.issue.attachments[0].id;
+    const fdReplace = new FormData();
+    fdReplace.append('replaceAttachmentId', String(oldAttId));
+    fdReplace.append('image', new Blob([SAMPLE_PNG], { type: 'image/png' }), 'web_replaced.png');
+    const replaceRes = await fetch(`${baseUrl}/api/issues/${satBackRes.issueId}/attachments`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${authToken}` },
+      body: fdReplace,
+    });
+    assert.equal(replaceRes.status, 201);
+    const afterWebReplace = await api(`/api/issues/${satBackRes.issueId}`);
+    assert.equal(afterWebReplace.data.issue.attachments.length, 1);
+    assert.equal(afterWebReplace.data.issue.attachments[0].id, oldAttId);
   });
 });

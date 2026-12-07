@@ -21,7 +21,7 @@ function getNextPdfVersion(reportingDate) {
 
 const PDF_COLUMNS = [
   { key: 'row_no', label: 'No', width: 28 },
-  { key: 'issue_cell', label: 'Issue', width: 175 },
+  { key: 'issue_cell', label: 'Issue/Request', width: 175 },
   { key: 'group_name', label: 'Group', width: 85 },
   { key: 'reported_by', label: 'Reported By', width: 85 },
   { key: 'reason', label: 'Reason', width: 170 },
@@ -80,7 +80,7 @@ async function generatePdfReport(reportingDate, options = {}) {
     doc.font('Helvetica-Bold').fontSize(11);
     doc.fillColor('#1E293B').text(`Reporting Date: ${formattedDate}`, startX, y, { continued: true });
     doc.fillColor('#94A3B8').text('   |   ', { continued: true });
-    doc.fillColor('#1D4ED8').text(`Total Issues: ${issues.length}`, { continued: true });
+    doc.fillColor('#1D4ED8').text(`Total Receives: ${issues.length}`, { continued: true });
     doc.fillColor('#94A3B8').text('   |   ', { continued: true });
     doc.fillColor('#15803D').text(`Total Fixed: ${fixedCount}`, { continued: true });
     doc.fillColor('#94A3B8').text('   |   ', { continued: true });

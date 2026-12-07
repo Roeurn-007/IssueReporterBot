@@ -962,7 +962,7 @@ onUnmounted(() => {
         <!-- Summary Cards -->
         <div class="grid grid-cols-2 gap-4 sm:grid-cols-4">
           <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm transition-all duration-200 hover:-translate-y-0.5 hover:shadow-md">
-            <div class="text-xs font-medium text-slate-500">Total Issues</div>
+            <div class="text-xs font-medium text-slate-500">Total Receives</div>
             <div class="mt-1 text-2xl font-bold text-slate-900">{{ activeDayData.summary.stats.total }}</div>
           </div>
           <div class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm transition-all duration-200 hover:-translate-y-0.5 hover:shadow-md">
@@ -1057,7 +1057,7 @@ onUnmounted(() => {
                   />
                 </th>
                 <th class="px-4 py-3 text-center">No</th>
-                <th class="px-4 py-3 text-left">Issue / Screenshot</th>
+                <th class="px-4 py-3 text-left">Issue/Request</th>
                 <th class="px-4 py-3 text-left">Group</th>
                 <th class="px-4 py-3 text-left">Reported By</th>
                 <th class="px-4 py-3 text-left">Time</th>

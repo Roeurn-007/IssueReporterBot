@@ -52,11 +52,86 @@ function normalizeGroupName(name) {
     .join(' ');
 }
 
+const WEEKDAY_MAP = {
+  sunday: 0,
+  sun: 0,
+  monday: 1,
+  mon: 1,
+  tuesday: 2,
+  tue: 2,
+  tues: 2,
+  wednesday: 3,
+  wed: 3,
+  thursday: 4,
+  thu: 4,
+  thur: 4,
+  thurs: 4,
+  friday: 5,
+  fri: 5,
+  saturday: 6,
+  sat: 6,
+};
+
+/**
+ * Resolve a weekday prefix like "Saturday 3:42PM" or "Yesterday 9:35AM" relative to referenceDateStr (YYYY-MM-DD).
+ * Always resolves backward to the past (or same day if weekday matches today).
+ */
+function resolveRequestDateAndTime(rawTimeStr, referenceDateStr) {
+  if (!rawTimeStr) {
+    return { requestDate: referenceDateStr, requestTime: null };
+  }
+
+  const cleaned = rawTimeStr
+    .replace(/^\(|\)$/g, '')
+    .replace(/(\d{1,2})\s*:\s*(\d{2})/g, '$1:$2')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const timeMatch = cleaned.match(/(\d{1,2}:\d{2}\s*(?:AM|PM)?)/i);
+  const pureTime = timeMatch ? timeMatch[1].replace(/\s+/g, ' ').toUpperCase() : cleaned;
+
+  const lower = cleaned.toLowerCase();
+  const [ry, rm, rd] = (referenceDateStr || '').split('-').map(Number);
+  if (!ry || !rm || !rd) {
+    return { requestDate: referenceDateStr, requestTime: pureTime };
+  }
+
+  const refDate = new Date(Date.UTC(ry, rm - 1, rd));
+  const refDow = refDate.getUTCDay();
+
+  if (/\byesterday\b/i.test(lower)) {
+    const target = new Date(refDate.getTime() - 86400000);
+    return {
+      requestDate: target.toISOString().slice(0, 10),
+      requestTime: pureTime,
+    };
+  }
+
+  for (const [name, targetDow] of Object.entries(WEEKDAY_MAP)) {
+    if (new RegExp(`\\b${name}\\b`, 'i').test(lower)) {
+      let diff = refDow - targetDow;
+      if (diff < 0) diff += 7;
+      const target = new Date(refDate.getTime() - diff * 86400000);
+      return {
+        requestDate: target.toISOString().slice(0, 10),
+        requestTime: pureTime,
+      };
+    }
+  }
+
+  return {
+    requestDate: referenceDateStr,
+    requestTime: pureTime,
+  };
+}
+
 /**
  * Parse the user's structured Telegram caption format:
  *   "Inventory Costing Team, Sophalmonineath Mai, 1:15PM,"
+ *   "Ford Cashier, RMAC Siem Reap, Saturday, 3:42PM,"
+ *   "Ford Cashier, Piseth Pov (2:33 PM)"
  *   ""
- *   "Ask for support on credit note on this bill but it show validate Operation."
+ *   "Ask for support..."
  *   ""
  *   "Not yet fix"   (or "Fixed 1:45 PM" / "Fixed")
  */
@@ -69,7 +144,7 @@ function parseStructuredGroupCaption(text) {
 
   if (lines.length < 2) return null;
 
-  // Header line: "Group Name, Reported By, [Day ]Time[,]" OR "Group Name, Reported By (Time)"
+  // Header line: "Group Name, Reported By, [Day,] Time[,]" OR "Group Name, Reported By (Time)"
   const headerParts = lines[0]
     .replace(/,+$/, '')
     .split(',')
@@ -78,21 +153,28 @@ function parseStructuredGroupCaption(text) {
 
   if (headerParts.length < 2) return null;
 
-  const containsTimePattern = /(\d{1,2}:\d{2}\s*(?:AM|PM)?)/i;
-  const trailingTimePattern = /^(.*?)\s*\(\s*(\d{1,2}:\d{2}\s*(?:AM|PM)?)\s*\)\s*$/i;
+  const containsTimePattern = /(\d{1,2}\s*:\s*\d{2}\s*(?:AM|PM)?)/i;
+  const trailingTimePattern = /^(.*?)\s*\(\s*(\d{1,2}\s*:\s*\d{2}\s*(?:AM|PM)?)\s*\)\s*$/i;
 
   let parsedGroup = normalizeGroupName(headerParts[0]);
   let parsedReporter = headerParts[1];
   let parsedTime = null;
 
-  const lastHeaderPart = headerParts[headerParts.length - 1];
+  const tailCombined = headerParts.slice(2).join(' ').trim();
   const trailingMatch = parsedReporter.match(trailingTimePattern);
 
-  if (headerParts.length >= 3 && containsTimePattern.test(lastHeaderPart)) {
-    parsedTime = lastHeaderPart.replace(/^\(|\)$/g, '').replace(/\s+/g, ' ').trim();
+  if (headerParts.length >= 3 && containsTimePattern.test(tailCombined)) {
+    parsedTime = tailCombined
+      .replace(/^\(|\)$/g, '')
+      .replace(/(\d{1,2})\s*:\s*(\d{2})/g, '$1:$2')
+      .replace(/\s+/g, ' ')
+      .trim();
   } else if (trailingMatch) {
     parsedReporter = trailingMatch[1].trim();
-    parsedTime = trailingMatch[2].replace(/\s+/g, ' ').toUpperCase();
+    parsedTime = trailingMatch[2]
+      .replace(/(\d{1,2})\s*:\s*(\d{2})/g, '$1:$2')
+      .replace(/\s+/g, ' ')
+      .toUpperCase();
   } else if (headerParts.length === 2) {
     const lastLine = lines[lines.length - 1];
     if (!/^(not yet fix|not fixed|pending|fixed|solved|done)\b/i.test(lastLine)) {
@@ -109,15 +191,18 @@ function parseStructuredGroupCaption(text) {
 
   if (bodyLines.length > 0) {
     const lastLine = bodyLines[bodyLines.length - 1];
-    const tm = lastLine.match(/(\d{1,2}:\d{2}\s*(?:AM|PM)?)/i);
+    const tm = lastLine.match(/(\d{1,2}\s*:\s*\d{2}\s*(?:AM|PM)?)/i);
+    const normFixTime = tm
+      ? tm[1].replace(/(\d{1,2})\s*:\s*(\d{2})/g, '$1:$2').replace(/\s+/g, ' ').trim().toUpperCase()
+      : null;
     if (/^(not yet fix|not yet fixed|not fixed|pending)\b/i.test(lastLine)) {
       status = 'Pending';
-      fixedTime = tm ? tm[1].trim().toUpperCase() : null;
+      fixedTime = normFixTime;
       fixDescription = 'Not yet fix';
       bodyLines = bodyLines.slice(0, -1);
     } else if (/^(fixed|solved|resolved|done)\b/i.test(lastLine)) {
       status = 'Fixed';
-      fixedTime = tm ? tm[1].trim().toUpperCase() : null;
+      fixedTime = normFixTime;
       fixDescription = 'Fixed';
       bodyLines = bodyLines.slice(0, -1);
     }
@@ -223,6 +308,7 @@ function extractIssueFields(text) {
 module.exports = {
   getErpKeywords,
   extractSoReference,
+  resolveRequestDateAndTime,
   parseStructuredGroupCaption,
   isResolutionMessage,
   deriveIssueTitle,

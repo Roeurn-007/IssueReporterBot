@@ -16,7 +16,7 @@ Automated daily collection, review, and **Word (`.docx`) / PDF (`.pdf`)** report
   - **Bot Heart Reaction (❤️)**: `Auto react ❤️ when Approved`, `Auto react ❤️ when Collected`, or `Disable`.
   - **Auto-Export & Auto-Send to Telegram**: Automatically generate `.docx` and send it to your authorized Telegram group(s) at your scheduled time.
 - **Word (`.docx`) & PDF (`.pdf`) Export**:
-  - Landscape layout with **RMA Cambodia** logo on page 1, colored summary (`Reporting Date | Total Issues | Total Fixed | Total Pending`), and 8 columns (`No | Issue | Group | Reported By | Reason | Request Date | Solve Date | Status`) with embedded screenshots.
+  - Landscape layout with **RMA Cambodia** logo on page 1, colored summary (`Reporting Date | Total Receives | Total Fixed | Total Pending`), and 8 columns (`No | Issue/Request | Group | Reported By | Reason | Request Date | Solve Date | Status`) with embedded screenshots.
   - Web Preview modal before downloading.
 - **Security & Admin Tools**:
   - Scrypt password hashing, HMAC-signed session tokens, rate-limited login, **My Profile** editor, **1-click Database Backup & Restore**, multi-select delete with 5-second **Undo**, and masked tokens/Chat IDs with Eye toggles.

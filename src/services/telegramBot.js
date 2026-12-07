@@ -13,7 +13,7 @@ const {
   ensureDailyReport,
   markReportUpdated,
 } = require('./dailyReportService');
-const { extractIssueFields } = require('./issueExtractor');
+const { extractIssueFields, resolveRequestDateAndTime } = require('./issueExtractor');
 const { emitDashboardEvent } = require('./eventBus');
 
 const ipv4Agent = new https.Agent({ family: 4, keepAlive: true });
@@ -468,7 +468,9 @@ async function ingestTelegramMessage(msg, options = {}) {
       const st = extracted.structured;
       const finalGroupName = st ? st.groupName : (isForwarded && msg.forwardedFromChat ? msg.forwardedFromChat : groupName);
       const finalReporter = st ? st.reportedBy : (isForwarded && msg.forwardedFromName ? msg.forwardedFromName : senderName);
-      const finalRequestTime = (st && st.requestTime) ? st.requestTime : zoned.time12;
+      const resolvedReq = st && st.requestTime ? resolveRequestDateAndTime(st.requestTime, zoned.date) : { requestDate: zoned.date, requestTime: zoned.time12 };
+      const finalRequestDate = resolvedReq.requestDate || zoned.date;
+      const finalRequestTime = resolvedReq.requestTime || zoned.time12;
       const finalStatus = st ? st.status : (extracted.isResolution ? 'Fixed' : 'New');
       const finalFixDesc = st ? st.fixDescription : null;
       const finalFixedTime = st ? st.fixedTime : (finalStatus === 'Fixed' ? (extracted.extractedFixTime || zoned.time12) : null);
@@ -495,7 +497,7 @@ async function ingestTelegramMessage(msg, options = {}) {
           msg.senderUsername || null,
           msg.senderId ? String(msg.senderId) : null,
           extracted.reason,
-          zoned.date,
+          finalRequestDate,
           finalRequestTime,
           extracted.soReference,
           finalStatus,
@@ -707,7 +709,8 @@ function normalizeTelegrafMessage(ctx, rawMessage = null) {
  * Handle edited Telegram messages/captions so edits like "Not yet fix" -> "Fixed 2:10 PM"
  * or edited replies update the existing issue in the database and dashboard.
  */
-async function handleEditedTelegramMessage(msg) {
+async function handleEditedTelegramMessage(msg, options = {}) {
+  const { skipDownload = false } = options;
   const db = getDb();
   const chatId = String(msg.chatId);
   const messageId = Number(msg.messageId);
@@ -716,14 +719,20 @@ async function handleEditedTelegramMessage(msg) {
     .get(chatId, messageId);
 
   if (!existing || !existing.issue_id) {
-    return ingestTelegramMessage(msg);
+    return ingestTelegramMessage(msg, options);
   }
+
+  const issueRow = db.prepare('SELECT request_date FROM issues WHERE id = ?').get(existing.issue_id);
+  const baseDate = issueRow?.request_date || toZonedParts(msg.date || Math.floor(Date.now() / 1000), getTimezone()).date;
 
   const text = (msg.text || '').trim();
   const extracted = extractIssueFields(text);
   const st = extracted.structured;
   const tz = getTimezone();
   const zoned = toZonedParts(msg.date || Math.floor(Date.now() / 1000), tz);
+
+  const attachmentIdsToDownload = [];
+  const oldFilesToCleanup = [];
 
   withTransaction((tx) => {
     tx.prepare(`UPDATE telegram_messages SET message_text = ? WHERE id = ?`).run(text, existing.id);
@@ -743,17 +752,22 @@ async function handleEditedTelegramMessage(msg) {
         ).run(text, zoned.date, fixTime, existing.issue_id);
       }
     } else if (st) {
+      const resolvedReq = st.requestTime
+        ? resolveRequestDateAndTime(st.requestTime, zoned.date)
+        : { requestDate: baseDate, requestTime: null };
+
       tx.prepare(
         `UPDATE issues
          SET title = ?,
              group_name = ?,
              reported_by = ?,
+             request_date = COALESCE(?, request_date),
              request_time = COALESCE(?, request_time),
              reason = ?,
              status = ?,
              fix_description = ?,
-             fixed_date = CASE WHEN ? = 'Fixed' THEN COALESCE(fixed_date, ?) ELSE NULL END,
-             fixed_time = CASE WHEN ? = 'Fixed' THEN COALESCE(?, fixed_time) ELSE NULL END,
+             fixed_date = CASE WHEN ? = 'Fixed' OR ? IS NOT NULL THEN COALESCE(fixed_date, ?) ELSE NULL END,
+             fixed_time = CASE WHEN ? = 'Fixed' OR ? IS NOT NULL THEN COALESCE(?, fixed_time) ELSE NULL END,
              original_message = ?,
              so_reference = COALESCE(?, so_reference),
              updated_at = datetime('now')
@@ -762,13 +776,16 @@ async function handleEditedTelegramMessage(msg) {
         extracted.title,
         st.groupName,
         st.reportedBy,
-        st.requestTime,
+        resolvedReq.requestDate,
+        resolvedReq.requestTime,
         extracted.reason,
         st.status,
         st.fixDescription,
         st.status,
+        st.fixedTime,
         zoned.date,
         st.status,
+        st.fixedTime,
         st.fixedTime,
         text,
         extracted.soReference,
@@ -785,7 +802,7 @@ async function handleEditedTelegramMessage(msg) {
              updated_at = datetime('now')
          WHERE id = ?`
       ).run(text, zoned.date, fixTime, existing.issue_id);
-    } else {
+    } else if (text) {
       tx.prepare(
         `UPDATE issues
          SET title = ?,
@@ -797,11 +814,75 @@ async function handleEditedTelegramMessage(msg) {
       ).run(extracted.title, extracted.reason, text, extracted.soReference, existing.issue_id);
     }
 
+    // Handle replaced/updated photo on edited message
+    const photos = Array.isArray(msg.photos) ? msg.photos : [];
+    if (photos.length > 0) {
+      const existingAtts = tx
+        .prepare('SELECT id, telegram_file_unique_id, file_path FROM issue_attachments WHERE telegram_message_id = ?')
+        .all(existing.id);
+
+      const newPhoto = photos[0];
+      const alreadyMatches = existingAtts.some(
+        (a) => newPhoto.fileUniqueId && a.telegram_file_unique_id === newPhoto.fileUniqueId
+      );
+
+      if (!alreadyMatches) {
+        for (const oldAtt of existingAtts) {
+          if (oldAtt.file_path) oldFilesToCleanup.push(oldAtt.file_path);
+          tx.prepare('DELETE FROM issue_attachments WHERE id = ?').run(oldAtt.id);
+        }
+        for (const photo of photos) {
+          if (photo.localPath) {
+            tx.prepare(
+              `INSERT INTO issue_attachments (
+                issue_id, telegram_message_id, telegram_file_id, telegram_file_unique_id,
+                file_name, file_path, mime_type, file_size, download_status
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'downloaded')`
+            ).run(
+              existing.issue_id,
+              existing.id,
+              photo.fileId || null,
+              photo.fileUniqueId || null,
+              photo.fileName || path.basename(photo.localPath),
+              photo.localPath,
+              photo.mimeType || 'image/jpeg',
+              photo.fileSize || null
+            );
+          } else if (photo.fileId) {
+            const attRes = tx
+              .prepare(
+                `INSERT INTO issue_attachments (
+                  issue_id, telegram_message_id, telegram_file_id, telegram_file_unique_id, download_status
+                ) VALUES (?, ?, ?, ?, 'pending')`
+              )
+              .run(existing.issue_id, existing.id, photo.fileId, photo.fileUniqueId || null);
+            attachmentIdsToDownload.push(Number(attRes.lastInsertRowid));
+          }
+        }
+      }
+    }
+
     tx.prepare(
       `INSERT INTO issue_updates (issue_id, telegram_message_id, update_type, summary, updated_by)
        VALUES (?, ?, 'edited', ?, ?)`
     ).run(existing.issue_id, existing.id, `Telegram message edited: ${text.slice(0, 120)}`, msg.senderName || 'Telegram User');
   });
+
+  for (const oldPath of oldFilesToCleanup) {
+    if (oldPath && fs.existsSync(oldPath)) {
+      try {
+        fs.unlinkSync(oldPath);
+      } catch {
+        // ignore cleanup errors
+      }
+    }
+  }
+
+  if (!skipDownload && attachmentIdsToDownload.length > 0) {
+    for (const attId of attachmentIdsToDownload) {
+      await downloadAttachment(attId);
+    }
+  }
 
   emitDashboardEvent('issue_updated', { issueId: existing.issue_id });
   return { action: 'edited', issueId: existing.issue_id };
@@ -875,6 +956,15 @@ async function startTelegramBot(overrideToken = null) {
         await handleEditedTelegramMessage(normalized);
       } catch (err) {
         console.error('[TelegramBot] Error handling edited_message:', err.message);
+      }
+    });
+
+    bot.on('edited_channel_post', async (ctx) => {
+      try {
+        const normalized = normalizeTelegrafMessage(ctx, ctx.editedChannelPost);
+        await handleEditedTelegramMessage(normalized);
+      } catch (err) {
+        console.error('[TelegramBot] Error handling edited_channel_post:', err.message);
       }
     });
 

@@ -26,7 +26,7 @@ const { getSetting, getTimezone } = require('./dailyReportService');
 
 const COLUMNS = [
   { key: 'row_no', label: 'No', widthPct: 5 },
-  { key: 'issue_cell', label: 'Issue', widthPct: 26 },
+  { key: 'issue_cell', label: 'Issue/Request', widthPct: 26 },
   { key: 'group_name', label: 'Group', widthPct: 11 },
   { key: 'reported_by', label: 'Reported By', widthPct: 11 },
   { key: 'reason', label: 'Reason', widthPct: 18 },
@@ -327,7 +327,7 @@ async function generateWordReport(reportingDate, options = {}) {
         color: '94A3B8',
       }),
       new TextRun({
-        text: `Total Issues: ${issues.length}`,
+        text: `Total Receives: ${issues.length}`,
         font: 'Calibri',
         size: 26,
         bold: true,

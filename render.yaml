@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: tmeissue-report
+    name: tmeissue-reporter
     runtime: node
     plan: free
     buildCommand: npm install && npm --prefix client install --include=dev && npm run client:build

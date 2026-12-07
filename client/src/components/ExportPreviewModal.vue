@@ -249,7 +249,7 @@ async function generateExport() {
                 <div class="mt-1 text-sm font-bold">
                   <span class="text-slate-800">Reporting Date: {{ preview.formattedDate }}</span>
                   <span class="mx-1.5 text-slate-400">|</span>
-                  <span class="text-blue-700">Total Issues: {{ effectiveCount }}</span>
+                  <span class="text-blue-700">Total Receives: {{ effectiveCount }}</span>
                   <span class="mx-1.5 text-slate-400">|</span>
                   <span class="text-emerald-700">Total Fixed: {{ effectiveFixedCount }}</span>
                   <span class="mx-1.5 text-slate-400">|</span>
@@ -264,7 +264,7 @@ async function generateExport() {
                   <tr>
                     <th v-if="exportMode === 'custom'" class="px-3 py-2 text-left">Pick</th>
                     <th class="px-3 py-2 text-center">No</th>
-                    <th class="px-3 py-2 text-left">Issue</th>
+                    <th class="px-3 py-2 text-left">Issue/Request</th>
                     <th class="px-3 py-2 text-left">Group</th>
                     <th class="px-3 py-2 text-left">Reported By</th>
                     <th class="px-3 py-2 text-left">Reason</th>
