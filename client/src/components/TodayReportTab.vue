@@ -326,8 +326,13 @@ function statusBadgeClass(status) {
               No issues collected for {{ activeDayData.summary.formattedDate }} yet.
             </td>
           </tr>
-          <tr v-for="(issue, idx) in filteredIssues" :key="issue.id" class="hover:bg-slate-50/70">
-            <td v-if="!isReadOnlyDay" class="whitespace-nowrap px-3 py-3 text-center">
+          <tr
+            v-for="(issue, idx) in filteredIssues"
+            :key="issue.id"
+            @click="emit('view-issue', { id: issue.id, readOnly: isReadOnlyDay })"
+            class="cursor-pointer hover:bg-slate-50/70"
+          >
+            <td v-if="!isReadOnlyDay" @click.stop class="whitespace-nowrap px-3 py-3 text-center">
               <input type="checkbox" :checked="selectedIssueIds.includes(issue.id)" @change="toggleIssueSelection(issue.id)" class="rounded border-slate-300" />
             </td>
             <td class="whitespace-nowrap px-4 py-3 text-center font-semibold text-slate-600">{{ idx + 1 }}</td>
@@ -366,7 +371,7 @@ function statusBadgeClass(status) {
                 {{ issue.status === 'Fixed' ? 'Fixed' : 'Not yet fix' }}
               </span>
             </td>
-            <td class="whitespace-nowrap px-4 py-3 text-right space-x-2">
+            <td @click.stop class="whitespace-nowrap px-4 py-3 text-right space-x-2">
               <button v-if="issue.review_status === 'Pending Review' && !isReadOnlyDay" @click="quickApprove(issue.id)" class="rounded bg-emerald-50 px-2 py-1 text-xs font-medium text-emerald-700 hover:bg-emerald-100">
                 Approve
               </button>

@@ -188,12 +188,17 @@ export function useDashboardState() {
     } else if (evt.type === 'attachment_updated') {
       scheduleRefreshCurrentView();
     } else if (evt.type === 'settings_updated') {
-      apiFetch('/settings')
-        .then((res) => {
-          settings.value = res.settings || settings.value;
-          updateClock();
-        })
-        .catch(() => {});
+      if (evt.payload?.settings) {
+        settings.value = evt.payload.settings;
+        updateClock();
+      } else {
+        apiFetch('/settings')
+          .then((res) => {
+            settings.value = res.settings || settings.value;
+            updateClock();
+          })
+          .catch(() => {});
+      }
       scheduleRefreshCurrentView();
     } else if (evt.type === 'auto_export_error') {
       notify(`Auto-Export Telegram Error: ${evt.payload?.error || 'Failed to send'}`);
