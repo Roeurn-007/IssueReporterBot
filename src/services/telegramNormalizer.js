@@ -1,17 +1,23 @@
 const path = require('path');
 
-function generateIssueCode(db, reportingDate) {
+async function generateIssueCode(db, reportingDate) {
+  if (db.dialect === 'postgres') {
+    await db.get('SELECT pg_advisory_xact_lock(hashtext(?))', `issue_code:${reportingDate}`);
+  }
   const compactDate = reportingDate.replace(/-/g, '');
   const prefix = `ISS-${compactDate}-`;
-  const row = db
-    .prepare(`SELECT issue_code FROM issues WHERE issue_code LIKE ? ORDER BY id DESC LIMIT 1`)
-    .get(`${prefix}%`);
-  let nextNum = 1;
-  if (row && row.issue_code) {
-    const lastPart = Number(row.issue_code.replace(prefix, ''));
-    if (!Number.isNaN(lastPart)) nextNum = lastPart + 1;
+  const rows = await db.all(
+    `SELECT issue_code FROM issues WHERE issue_code LIKE ?`,
+    `${prefix}%`
+  );
+  let maxNum = 0;
+  for (const row of rows) {
+    if (row && row.issue_code) {
+      const part = Number(row.issue_code.replace(prefix, ''));
+      if (!Number.isNaN(part) && part > maxNum) maxNum = part;
+    }
   }
-  return `${prefix}${String(nextNum).padStart(3, '0')}`;
+  return `${prefix}${String(maxNum + 1).padStart(3, '0')}`;
 }
 
 function buildTelegramLink(chatId, messageId, username = null) {
@@ -29,16 +35,15 @@ function buildTelegramLink(chatId, messageId, username = null) {
 /**
  * Shared attachment DB insertion helper for both ingestion and edited messages.
  */
-function insertMessageAttachments(tx, issueId, telegramMsgDbId, photos = []) {
+async function insertMessageAttachments(tx, issueId, telegramMsgDbId, photos = []) {
   const pendingIds = [];
   for (const photo of photos) {
     if (photo.localPath) {
-      tx.prepare(
+      await tx.run(
         `INSERT INTO issue_attachments (
           issue_id, telegram_message_id, telegram_file_id, telegram_file_unique_id,
           file_name, file_path, mime_type, file_size, download_status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'downloaded')`
-      ).run(
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'downloaded')`,
         issueId,
         telegramMsgDbId,
         photo.fileId || null,
@@ -49,13 +54,15 @@ function insertMessageAttachments(tx, issueId, telegramMsgDbId, photos = []) {
         photo.fileSize || null
       );
     } else if (photo.fileId) {
-      const attRes = tx
-        .prepare(
-          `INSERT INTO issue_attachments (
-            issue_id, telegram_message_id, telegram_file_id, telegram_file_unique_id, download_status
-          ) VALUES (?, ?, ?, ?, 'pending')`
-        )
-        .run(issueId, telegramMsgDbId, photo.fileId, photo.fileUniqueId || null);
+      const attRes = await tx.run(
+        `INSERT INTO issue_attachments (
+          issue_id, telegram_message_id, telegram_file_id, telegram_file_unique_id, download_status
+        ) VALUES (?, ?, ?, ?, 'pending')`,
+        issueId,
+        telegramMsgDbId,
+        photo.fileId,
+        photo.fileUniqueId || null
+      );
       pendingIds.push(Number(attRes.lastInsertRowid));
     }
   }

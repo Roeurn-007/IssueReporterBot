@@ -1,5 +1,5 @@
 const { getDb } = require('../db/database');
-const { getTodayReportingDate, isAtOrPastTime, formatReportingDate } = require('../utils/timezone');
+const { getTodayReportingDate, isAtOrPastTime } = require('../utils/timezone');
 const { getSetting, setSetting, getTimezone, getPreferredExportTime } = require('./dailyReportService');
 const { generateWordReport, getIssuesForExport } = require('./docxExporter');
 const { sendDocumentToTelegramGroup } = require('./telegramBot');
@@ -9,21 +9,21 @@ let schedulerTimer = null;
 let isAutoExportRunning = false;
 
 /**
- * Check if today's auto-export should run at or after collection_end_time.
+ * Check if today's auto-export should run at or after preferred_export_time.
  */
 async function checkAndRunAutoExport(now = new Date()) {
   if (isAutoExportRunning) {
     return { ran: false, reason: 'already_running' };
   }
-  if (getSetting('auto_export_enabled', 'false') !== 'true') {
+  if ((await getSetting('auto_export_enabled', 'false')) !== 'true') {
     return { ran: false, reason: 'disabled' };
   }
 
-  const tz = getTimezone();
+  const tz = await getTimezone();
   const today = getTodayReportingDate(tz, now);
 
   // Respect working days setting
-  const collectionDays = getSetting('collection_days', 'everyday');
+  const collectionDays = await getSetting('collection_days', 'everyday');
   if (collectionDays !== 'everyday') {
     const [y, m, d] = today.split('-').map(Number);
     const dayOfWeek = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
@@ -34,16 +34,16 @@ async function checkAndRunAutoExport(now = new Date()) {
   }
 
   // Already auto-exported today?
-  if (getSetting('last_auto_exported_date', '') === today) {
+  if ((await getSetting('last_auto_exported_date', '')) === today) {
     return { ran: false, reason: 'already_exported_today' };
   }
 
-  const exportTime = (getPreferredExportTime() || '14:30').trim();
+  const exportTime = ((await getPreferredExportTime()) || '14:30').trim();
   if (!isAtOrPastTime(exportTime, tz, now)) {
     return { ran: false, reason: 'before_export_time' };
   }
 
-  const exportable = getIssuesForExport(today, { includePendingReview: true });
+  const exportable = await getIssuesForExport(today, { includePendingReview: true });
   if (exportable.length === 0) {
     return { ran: false, reason: 'no_issues_today' };
   }
@@ -56,13 +56,13 @@ async function checkAndRunAutoExport(now = new Date()) {
       exportedBy: 'Auto Export Scheduler',
     });
 
-    setSetting('last_auto_exported_date', today);
+    await setSetting('last_auto_exported_date', today);
 
     let sentCount = 0;
     const errors = [];
-    if (getSetting('auto_send_to_group', 'true') === 'true') {
+    if ((await getSetting('auto_send_to_group', 'true')) === 'true') {
       const db = getDb();
-      const groups = db.prepare('SELECT chat_id FROM telegram_groups WHERE is_enabled = 1').all();
+      const groups = await db.all('SELECT chat_id FROM telegram_groups WHERE is_enabled = 1');
       const cleanTelegramFilename = `Daily_Issue_Report_${today}.docx`;
       const caption = [
         'Dear Bong,',

@@ -17,7 +17,8 @@ import ConfirmModal from './components/ConfirmModal.vue';
 const {
   user, activeTab, selectedDate, activeDayData, reportsList,
   botStatus, botStatusLabel, botStatusBadgeClass, groups, settings,
-  backups, admins, toasts, pendingDeletes, currentClock, confirmState,
+  backups, admins, toasts, pendingDeletes, currentClock, confirmState, lastLiveEvent,
+  wakingServer,
   notify, askConfirm, handleConfirmOk, updateClock,
   loadInitialData, loadDay, loadTelegramData, loadSettingsData,
   refreshCurrentView, switchTab, checkAuth, onAuthenticated,
@@ -67,7 +68,13 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <LoginView v-if="!user" @authenticated="onAuthenticated" />
+  <div v-if="wakingServer" class="flex min-h-screen flex-col items-center justify-center bg-slate-50 px-4 text-center">
+    <div class="h-10 w-10 animate-spin rounded-full border-4 border-blue-200 border-t-blue-700"></div>
+    <h2 class="mt-4 text-base font-semibold text-slate-800">Connecting to Issue Reporter Server...</h2>
+    <p class="mt-1 max-w-sm text-xs text-slate-500">If the free server was asleep, it may take up to 50 seconds to wake up and load your Supabase data.</p>
+  </div>
+
+  <LoginView v-else-if="!user" @authenticated="onAuthenticated" />
 
   <div v-else class="flex min-h-screen bg-slate-50">
     <AppSidebar
@@ -104,8 +111,13 @@ onUnmounted(() => {
         :settings="settings"
         :current-clock="currentClock"
         :selected-date="selectedDate"
+        :pending-deletes="pendingDeletes"
         @open-date="openDateReport"
         @open-export="openExportPreview"
+        @refresh="refreshCurrentView"
+        @notify="notify"
+        @ask-confirm="askConfirm"
+        @schedule-delete="scheduleUndoableDelete"
       />
       <TelegramTab
         v-else-if="activeTab === 'telegram'"
@@ -149,6 +161,7 @@ onUnmounted(() => {
       :open="showIssueModal"
       :issue-id="selectedIssueId"
       :read-only="selectedIssueReadOnly"
+      :live-event="lastLiveEvent"
       @close="showIssueModal = false"
       @updated="notify('Issue updated'); refreshCurrentView()"
     />

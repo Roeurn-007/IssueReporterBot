@@ -2,22 +2,11 @@ const fs = require('fs');
 const path = require('path');
 const PDFDocument = require('pdfkit');
 const { config } = require('../config/env');
-const { getDb, withTransaction } = require('../db/database');
+const { withTransaction } = require('../db/database');
 const { formatReportingDate, toZonedParts } = require('../utils/timezone');
 const { getSetting, getTimezone } = require('./dailyReportService');
-const { getIssuesForExport } = require('./docxExporter');
-
-function getNextPdfVersion(reportingDate) {
-  const db = getDb();
-  const row = db
-    .prepare(
-      `SELECT COALESCE(MAX(version), 0) AS max_ver
-       FROM export_history
-       WHERE reporting_date = ? AND format = 'pdf'`
-    )
-    .get(reportingDate);
-  return Number(row?.max_ver || 0) + 1;
-}
+const { getIssuesForExport, getNextExportVersion } = require('./reportQueryService');
+const { uploadFileToStorage } = require('./storageService');
 
 const PDF_COLUMNS = [
   { key: 'row_no', label: 'No', width: 28 },
@@ -40,10 +29,10 @@ async function generatePdfReport(reportingDate, options = {}) {
     exportedBy = 'Roeurn Rors',
   } = options;
 
-  const tz = getTimezone();
-  const reportTitle = getSetting('report_title', 'ISSUE REPORT TRACKER');
-  const issues = getIssuesForExport(reportingDate, { includePendingReview, selectedIssueIds });
-  const version = getNextPdfVersion(reportingDate);
+  const tz = await getTimezone();
+  const reportTitle = await getSetting('report_title', 'ISSUE REPORT TRACKER');
+  const issues = await getIssuesForExport(reportingDate, { includePendingReview, selectedIssueIds });
+  const version = await getNextExportVersion(reportingDate, 'pdf');
   const filename = `Daily_Issue_Report_${reportingDate}_v${version}.pdf`;
   const filePath = path.join(config.paths.exports, filename);
   const formattedDate = formatReportingDate(reportingDate, 'long');
@@ -216,26 +205,37 @@ async function generatePdfReport(reportingDate, options = {}) {
     stream.on('error', reject);
   });
 
+  await uploadFileToStorage(`exports/${filename}`, fs.readFileSync(filePath), 'application/pdf').catch((err) => {
+    console.warn('[PdfExporter] Supabase upload skipped/failed:', err.message);
+  });
+
   const generatedZoned = toZonedParts(new Date(), tz);
   const issueIds = issues.map((i) => i.id);
-  const exportRecord = withTransaction((tx) => {
-    const res = tx
-      .prepare(
-        `INSERT INTO export_history (
-          reporting_date, version, format, export_type, filename, file_path,
-          include_screenshots, issue_count, included_issue_ids, exported_by, is_outdated
-        ) VALUES (?, ?, 'pdf', 'pdf', ?, ?, 1, ?, ?, ?, 0)`
-      )
-      .run(reportingDate, version, filename, filePath, issues.length, JSON.stringify(issueIds), exportedBy);
+  const exportRecord = await withTransaction(async (tx) => {
+    const res = await tx.run(
+      `INSERT INTO export_history (
+        reporting_date, version, format, export_type, filename, file_path,
+        include_screenshots, issue_count, included_issue_ids, exported_by, is_outdated
+      ) VALUES (?, ?, 'pdf', 'pdf', ?, ?, 1, ?, ?, ?, 0)`,
+      reportingDate,
+      version,
+      filename,
+      filePath,
+      issues.length,
+      JSON.stringify(issueIds),
+      exportedBy
+    );
 
-    tx.prepare(
+    await tx.run(
       `UPDATE daily_reports
        SET last_exported_at = COALESCE(last_exported_at, ?),
            updated_at = datetime('now')
-       WHERE reporting_date = ?`
-    ).run(generatedZoned.isoUtc, reportingDate);
+       WHERE reporting_date = ?`,
+      generatedZoned.isoUtc,
+      reportingDate
+    );
 
-    return tx.prepare('SELECT * FROM export_history WHERE id = ?').get(Number(res.lastInsertRowid));
+    return tx.get('SELECT * FROM export_history WHERE id = ?', Number(res.lastInsertRowid));
   });
 
   return {

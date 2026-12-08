@@ -2,10 +2,11 @@ const express = require('express');
 const fs = require('fs');
 const { requireAuth } = require('../middleware/auth');
 const { getDb, withTransaction } = require('../db/database');
-const { getTodayReportingDate } = require('../utils/timezone');
+const { getTodayReportingDate, formatReportingDate } = require('../utils/timezone');
 const {
   getTimezone,
   getSetting,
+  getPreferredExportTime,
   listDailyReports,
   getDailySummary,
 } = require('../services/dailyReportService');
@@ -14,62 +15,88 @@ const { generateExcelReport } = require('../services/excelExporter');
 const { generatePdfReport } = require('../services/pdfExporter');
 const { sendDocumentToTelegramGroup, reactHeartToIssues } = require('../services/telegramBot');
 const { emitDashboardEvent } = require('../services/eventBus');
+const {
+  ensureLocalExportFile,
+  deleteFileFromStorage,
+  extractStorageKey,
+} = require('../services/storageService');
 
 const router = express.Router();
 router.use(requireAuth);
 
-router.get('/', (req, res) => {
-  const reports = listDailyReports();
-  res.json({ reports, timezone: getTimezone() });
+router.get('/', async (req, res, next) => {
+  try {
+    const reports = await listDailyReports();
+    res.json({ reports, timezone: await getTimezone() });
+  } catch (err) {
+    next(err);
+  }
 });
 
-router.get('/today', (req, res) => {
-  const tz = getTimezone();
-  const today = getTodayReportingDate(tz);
-  const summary = getDailySummary(today);
-  res.json({ summary, timezone: tz });
+router.get('/today', async (req, res, next) => {
+  try {
+    const tz = await getTimezone();
+    const today = getTodayReportingDate(tz);
+    const summary = await getDailySummary(today);
+    res.json({ summary, timezone: tz });
+  } catch (err) {
+    next(err);
+  }
 });
 
-router.get('/exports/:exportId/download', (req, res) => {
-  const exportId = Number(req.params.exportId);
-  const db = getDb();
-  const record = db.prepare('SELECT * FROM export_history WHERE id = ?').get(exportId);
-  if (!record) {
-    return res.status(404).json({ error: 'Export record not found' });
-  }
-  if (!fs.existsSync(record.file_path)) {
-    return res.status(404).json({ error: 'Export file not found on disk' });
-  }
-  res.download(record.file_path, record.filename);
-});
-
-router.delete('/exports/:exportId', (req, res) => {
-  const exportId = Number(req.params.exportId);
-  const db = getDb();
-  const record = db.prepare('SELECT * FROM export_history WHERE id = ?').get(exportId);
-  if (!record) {
-    return res.status(404).json({ error: 'Export record not found' });
-  }
-  if (record.file_path && fs.existsSync(record.file_path)) {
-    try {
-      fs.unlinkSync(record.file_path);
-    } catch {
-      // ignore
+router.get('/exports/:exportId/download', async (req, res, next) => {
+  try {
+    const exportId = Number(req.params.exportId);
+    const db = getDb();
+    const record = await db.get('SELECT * FROM export_history WHERE id = ?', exportId);
+    if (!record) {
+      return res.status(404).json({ error: 'Export record not found' });
     }
+    const localPath = await ensureLocalExportFile(record);
+    if (!localPath || !fs.existsSync(localPath)) {
+      return res.status(404).json({ error: 'Export file not found on disk' });
+    }
+    res.download(localPath, record.filename);
+  } catch (err) {
+    next(err);
   }
-  db.prepare('DELETE FROM export_history WHERE id = ?').run(exportId);
-  res.json({ deleted: true });
+});
+
+router.delete('/exports/:exportId', async (req, res, next) => {
+  try {
+    const exportId = Number(req.params.exportId);
+    const db = getDb();
+    const record = await db.get('SELECT * FROM export_history WHERE id = ?', exportId);
+    if (!record) {
+      return res.status(404).json({ error: 'Export record not found' });
+    }
+    if (record.file_path && !record.file_path.startsWith('supabase://') && fs.existsSync(record.file_path)) {
+      try {
+        fs.unlinkSync(record.file_path);
+      } catch {
+        // ignore
+      }
+    }
+    const key = extractStorageKey(record.file_path, 'exports', record.filename);
+    if (key) {
+      await deleteFileFromStorage(key).catch(() => {});
+    }
+    await db.run('DELETE FROM export_history WHERE id = ?', exportId);
+    res.json({ deleted: true });
+  } catch (err) {
+    next(err);
+  }
 });
 
 router.post('/exports/:exportId/send-telegram', async (req, res) => {
   try {
     const exportId = Number(req.params.exportId);
     const db = getDb();
-    const record = db.prepare('SELECT * FROM export_history WHERE id = ?').get(exportId);
+    const record = await db.get('SELECT * FROM export_history WHERE id = ?', exportId);
     if (!record) {
       return res.status(404).json({ error: 'Export record not found' });
     }
-    const groups = db.prepare('SELECT chat_id, title FROM telegram_groups WHERE is_enabled = 1').all();
+    const groups = await db.all('SELECT chat_id, title FROM telegram_groups WHERE is_enabled = 1');
     if (groups.length === 0) {
       return res.status(400).json({ error: 'No enabled Telegram groups found' });
     }
@@ -102,71 +129,146 @@ router.post('/exports/:exportId/send-telegram', async (req, res) => {
   }
 });
 
-router.get('/:date', (req, res) => {
-  const dateStr = req.params.date;
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
-    return res.status(400).json({ error: 'Invalid date format (expected YYYY-MM-DD)' });
+router.get('/:date', async (req, res, next) => {
+  try {
+    const dateStr = req.params.date;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+      return res.status(400).json({ error: 'Invalid date format (expected YYYY-MM-DD)' });
+    }
+
+    const tz = await getTimezone();
+    const summary = await getDailySummary(dateStr);
+    if (!summary) {
+      return res.json({
+        summary: {
+          reportingDate: dateStr,
+          formattedDate: formatReportingDate(dateStr, 'long'),
+          shortDate: formatReportingDate(dateStr, 'short'),
+          isToday: dateStr === getTodayReportingDate(tz),
+          preferredExportTime: await getPreferredExportTime(),
+          lastMessageAt: null,
+          lastExportedAt: null,
+          hasUpdatesAfterExport: false,
+          collectionStatus: 'Collecting',
+          stats: {
+            total: 0,
+            newCount: 0,
+            pendingCount: 0,
+            inProgressCount: 0,
+            fixedCount: 0,
+            closedCount: 0,
+            pendingReview: 0,
+            approved: 0,
+            rejected: 0,
+            duplicate: 0,
+          },
+          exports: [],
+        },
+        issues: [],
+        timezone: tz,
+      });
+    }
+
+    const db = getDb();
+    const rawIssues = await db.all('SELECT * FROM issues WHERE reporting_date = ? ORDER BY id ASC', dateStr);
+    const attByIssue = new Map();
+    const updByIssue = new Map();
+
+    if (rawIssues.length > 0) {
+      const ids = rawIssues.map((i) => i.id);
+      const placeholders = ids.map(() => '?').join(',');
+      const [allAtts, allUpds] = await Promise.all([
+        db.all(`SELECT * FROM issue_attachments WHERE issue_id IN (${placeholders}) ORDER BY id ASC`, ...ids),
+        db.all(`SELECT * FROM issue_updates WHERE issue_id IN (${placeholders}) ORDER BY id ASC`, ...ids),
+      ]);
+      for (const a of allAtts) {
+        if (!attByIssue.has(a.issue_id)) attByIssue.set(a.issue_id, []);
+        attByIssue.get(a.issue_id).push(a);
+      }
+      for (const u of allUpds) {
+        if (!updByIssue.has(u.issue_id)) updByIssue.set(u.issue_id, []);
+        updByIssue.get(u.issue_id).push(u);
+      }
+    }
+
+    const issues = rawIssues.map((issue) => ({
+      ...issue,
+      is_forwarded: Boolean(issue.is_forwarded),
+      needs_link_review: Boolean(issue.needs_link_review),
+      unverified_fields: issue.unverified_fields ? JSON.parse(issue.unverified_fields) : [],
+      attachments: attByIssue.get(issue.id) || [],
+      updates: updByIssue.get(issue.id) || [],
+    }));
+
+    res.json({ summary, issues, timezone: await getTimezone() });
+  } catch (err) {
+    next(err);
   }
-
-  const summary = getDailySummary(dateStr);
-  if (!summary) {
-    return res.status(404).json({ error: 'No daily report found for this date' });
-  }
-
-  const db = getDb();
-  const issues = db
-    .prepare('SELECT * FROM issues WHERE reporting_date = ? ORDER BY id ASC')
-    .all(dateStr)
-    .map((issue) => {
-      const attachments = db
-        .prepare('SELECT * FROM issue_attachments WHERE issue_id = ? ORDER BY id ASC')
-        .all(issue.id);
-      const updates = db
-        .prepare('SELECT * FROM issue_updates WHERE issue_id = ? ORDER BY id ASC')
-        .all(issue.id);
-      return {
-        ...issue,
-        is_forwarded: Boolean(issue.is_forwarded),
-        needs_link_review: Boolean(issue.needs_link_review),
-        unverified_fields: issue.unverified_fields ? JSON.parse(issue.unverified_fields) : [],
-        attachments,
-        updates,
-      };
-    });
-
-  res.json({ summary, issues, timezone: getTimezone() });
 });
 
-router.get('/:date/export/preview', (req, res) => {
-  const dateStr = req.params.date;
-  const includePending = req.query.includePending === 'true';
-  const includeScreenshots = req.query.includeScreenshots === 'true';
+router.get('/:date/export/preview', async (req, res, next) => {
+  try {
+    const dateStr = req.params.date;
+    const includePending = req.query.includePending === 'true';
+    const includeScreenshots = req.query.includeScreenshots === 'true';
 
-  const summary = getDailySummary(dateStr);
-  if (!summary) {
-    return res.status(404).json({ error: 'No daily report found for this date' });
+    const tz = await getTimezone();
+    const summary = await getDailySummary(dateStr);
+    if (!summary) {
+      return res.json({
+        summary: {
+          reportingDate: dateStr,
+          formattedDate: formatReportingDate(dateStr, 'long'),
+          shortDate: formatReportingDate(dateStr, 'short'),
+          isToday: dateStr === getTodayReportingDate(tz),
+          preferredExportTime: await getPreferredExportTime(),
+          lastMessageAt: null,
+          lastExportedAt: null,
+          hasUpdatesAfterExport: false,
+          collectionStatus: 'Collecting',
+          stats: {
+            total: 0,
+            newCount: 0,
+            pendingCount: 0,
+            inProgressCount: 0,
+            fixedCount: 0,
+            closedCount: 0,
+            pendingReview: 0,
+            approved: 0,
+            rejected: 0,
+            duplicate: 0,
+          },
+          exports: [],
+        },
+        issues: [],
+        timezone: tz,
+      });
+    }
+
+    const selectedIssues = await getIssuesForExport(dateStr, { includePendingReview: includePending });
+    const db = getDb();
+    const maxVerRow = await db.get(
+      `SELECT COALESCE(MAX(version), 0) AS max_ver FROM export_history WHERE reporting_date = ? AND format = 'docx'`,
+      dateStr
+    );
+    const nextVersion = Number(maxVerRow?.max_ver || 0) + 1;
+
+    res.json({
+      reportingDate: dateStr,
+      formattedDate: summary.formattedDate,
+      totalCollected: summary.stats.total,
+      approvedCount: summary.stats.approved,
+      pendingReviewCount: summary.stats.pendingReview,
+      selectedCount: selectedIssues.length,
+      includeScreenshots,
+      includePending,
+      nextVersion,
+      suggestedFilename: `Daily_Issue_Report_${dateStr}_v${nextVersion}.docx`,
+      issues: selectedIssues,
+    });
+  } catch (err) {
+    next(err);
   }
-
-  const selectedIssues = getIssuesForExport(dateStr, { includePendingReview: includePending });
-  const db = getDb();
-  const maxVerRow = db
-    .prepare(`SELECT COALESCE(MAX(version), 0) AS max_ver FROM export_history WHERE reporting_date = ? AND format = 'docx'`)
-    .get(dateStr);
-  const nextVersion = Number(maxVerRow?.max_ver || 0) + 1;
-
-  res.json({
-    reportingDate: dateStr,
-    formattedDate: summary.formattedDate,
-    totalCollected: summary.stats.total,
-    approvedCount: summary.stats.approved,
-    pendingReviewCount: summary.stats.pendingReview,
-    selectedCount: selectedIssues.length,
-    includeScreenshots,
-    includePending,
-    nextVersion,
-    suggestedFilename: `Daily_Issue_Report_${dateStr}_v${nextVersion}.docx`,
-    issues: selectedIssues,
-  });
 });
 
 router.post('/:date/export/word', async (req, res) => {
@@ -254,63 +356,140 @@ router.post('/:date/export/pdf', async (req, res) => {
   }
 });
 
-router.post('/:date/approve-all', async (req, res) => {
-  const dateStr = req.params.date;
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
-    return res.status(400).json({ error: 'Invalid date format (expected YYYY-MM-DD)' });
-  }
+router.post('/:date/approve-all', async (req, res, next) => {
+  try {
+    const dateStr = req.params.date;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+      return res.status(400).json({ error: 'Invalid date format (expected YYYY-MM-DD)' });
+    }
 
-  const rawIds = Array.isArray(req.body?.issueIds) ? req.body.issueIds.map(Number).filter(Boolean) : null;
-  const adminName = req.admin.display_name || req.admin.username;
+    const rawIds = Array.isArray(req.body?.issueIds) ? req.body.issueIds.map(Number).filter(Boolean) : null;
+    const adminName = req.admin.display_name || req.admin.username;
 
-  const approvedIds = withTransaction((tx) => {
-    const pendingRows = rawIds && rawIds.length > 0
-      ? tx
-          .prepare(
+    const approvedIds = await withTransaction(async (tx) => {
+      const pendingRows = rawIds && rawIds.length > 0
+        ? await tx.all(
             `SELECT id, review_status FROM issues
              WHERE reporting_date = ? AND review_status = 'Pending Review'
-               AND id IN (${rawIds.map(() => '?').join(',')})`
+               AND id IN (${rawIds.map(() => '?').join(',')})`,
+            dateStr,
+            ...rawIds
           )
-          .all(dateStr, ...rawIds)
-      : tx
-          .prepare(
+        : await tx.all(
             `SELECT id, review_status FROM issues
-             WHERE reporting_date = ? AND review_status = 'Pending Review'`
-          )
-          .all(dateStr);
+             WHERE reporting_date = ? AND review_status = 'Pending Review'`,
+            dateStr
+          );
 
-    if (pendingRows.length === 0) return [];
+      if (pendingRows.length === 0) return [];
 
-    const updateIssue = tx.prepare(
-      `UPDATE issues
-       SET review_status = 'Approved',
-           needs_link_review = 0,
-           updated_at = datetime('now')
-       WHERE id = ?`
-    );
-    const insertUpdate = tx.prepare(
-      `INSERT INTO issue_updates (issue_id, update_type, summary, previous_value, new_value, updated_by)
-       VALUES (?, 'review', 'Batch approved all pending issues', ?, 'Approved', ?)`
-    );
+      const ids = [];
+      for (const row of pendingRows) {
+        await tx.run(
+          `UPDATE issues
+           SET review_status = 'Approved',
+               needs_link_review = 0,
+               updated_at = datetime('now')
+           WHERE id = ?`,
+          row.id
+        );
+        await tx.run(
+          `INSERT INTO issue_updates (issue_id, update_type, summary, previous_value, new_value, updated_by)
+           VALUES (?, 'review', 'Batch approved all pending issues', ?, 'Approved', ?)`,
+          row.id,
+          row.review_status,
+          adminName
+        );
+        ids.push(row.id);
+      }
+      return ids;
+    });
 
-    const ids = [];
-    for (const row of pendingRows) {
-      updateIssue.run(row.id);
-      insertUpdate.run(row.id, row.review_status, adminName);
-      ids.push(row.id);
+    if (approvedIds.length > 0) {
+      const reactMode = await getSetting('react_on_collect', 'on_approve');
+      if (reactMode === 'on_approve' || reactMode === 'true') {
+        await reactHeartToIssues(approvedIds);
+      }
+      emitDashboardEvent('issue_reviewed', { reportingDate: dateStr, reviewStatus: 'Approved', issueIds: approvedIds });
     }
-    return ids;
-  });
 
-  if (approvedIds.length > 0) {
-    const reactMode = getSetting('react_on_collect', 'on_approve');
-    if (reactMode === 'on_approve' || reactMode === 'true') {
-      await reactHeartToIssues(approvedIds);
-    }
-    emitDashboardEvent('issue_reviewed', { reportingDate: dateStr, reviewStatus: 'Approved', issueIds: approvedIds });
+    res.json({ approvedCount: approvedIds.length, issueIds: approvedIds });
+  } catch (err) {
+    next(err);
   }
+});
 
-  res.json({ approvedCount: approvedIds.length, issueIds: approvedIds });
+router.delete('/:date', async (req, res, next) => {
+  try {
+    const dateStr = req.params.date;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+      return res.status(400).json({ error: 'Invalid date format (expected YYYY-MM-DD)' });
+    }
+
+    const db = getDb();
+    const existing = await db.get('SELECT reporting_date FROM daily_reports WHERE reporting_date = ?', dateStr);
+    if (!existing) {
+      return res.status(404).json({ error: 'Daily report not found' });
+    }
+
+    const attachments = await db.all(
+      `SELECT ia.file_path, ia.file_name
+       FROM issue_attachments ia
+       JOIN issues i ON i.id = ia.issue_id
+       WHERE i.reporting_date = ?`,
+      dateStr
+    );
+    const exportsList = await db.all(
+      'SELECT file_path, filename FROM export_history WHERE reporting_date = ?',
+      dateStr
+    );
+
+    await withTransaction(async (tx) => {
+      await tx.run(
+        `DELETE FROM telegram_messages
+         WHERE reporting_date = ?
+            OR issue_id IN (SELECT id FROM issues WHERE reporting_date = ?)`,
+        dateStr,
+        dateStr
+      );
+      await tx.run('DELETE FROM issues WHERE reporting_date = ?', dateStr);
+      await tx.run('DELETE FROM export_history WHERE reporting_date = ?', dateStr);
+      await tx.run('DELETE FROM daily_reports WHERE reporting_date = ?', dateStr);
+    });
+
+    for (const att of attachments) {
+      if (att.file_path && !att.file_path.startsWith('supabase://') && fs.existsSync(att.file_path)) {
+        try {
+          fs.unlinkSync(att.file_path);
+        } catch {
+          // ignore cleanup error
+        }
+      }
+      const key = extractStorageKey(att.file_path, 'screenshots', att.file_name);
+      if (key) {
+        await deleteFileFromStorage(key).catch(() => {});
+      }
+    }
+
+    for (const exp of exportsList) {
+      if (exp.file_path && !exp.file_path.startsWith('supabase://') && fs.existsSync(exp.file_path)) {
+        try {
+          fs.unlinkSync(exp.file_path);
+        } catch {
+          // ignore cleanup error
+        }
+      }
+      const key = extractStorageKey(exp.file_path, 'exports', exp.filename);
+      if (key) {
+        await deleteFileFromStorage(key).catch(() => {});
+      }
+    }
+
+    emitDashboardEvent('report_deleted', { reportingDate: dateStr });
+    res.json({ deleted: true, reportingDate: dateStr });
+  } catch (err) {
+    next(err);
+  }
 });
 
 module.exports = router;

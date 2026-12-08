@@ -38,23 +38,31 @@ async function saveBotToken() {
       confirmLabel: 'Put in Standby',
       variant: 'warning',
       onConfirm: async () => {
-        const res = await apiFetch('/telegram/token', {
-          method: 'POST',
-          body: JSON.stringify({ token: '' }),
-        });
-        emit('update:botStatus', res.bot);
-        emit('notify', `Telegram bot status: ${res.bot.status}`);
+        try {
+          const res = await apiFetch('/telegram/token', {
+            method: 'POST',
+            body: JSON.stringify({ token: '' }),
+          });
+          emit('update:botStatus', res.bot);
+          emit('notify', `Telegram bot status: ${res.bot.status}`);
+        } catch (err) {
+          emit('notify', err.message || 'Failed to update bot token', 'error');
+        }
       },
     });
     return;
   }
-  const res = await apiFetch('/telegram/token', {
-    method: 'POST',
-    body: JSON.stringify({ token: botTokenInput.value }),
-  });
-  emit('update:botStatus', res.bot);
-  botTokenInput.value = '';
-  emit('notify', `Telegram bot status: ${res.bot.status}`);
+  try {
+    const res = await apiFetch('/telegram/token', {
+      method: 'POST',
+      body: JSON.stringify({ token: botTokenInput.value }),
+    });
+    emit('update:botStatus', res.bot);
+    botTokenInput.value = '';
+    emit('notify', `Telegram bot status: ${res.bot.status}`);
+  } catch (err) {
+    emit('notify', err.message || 'Failed to update bot token', 'error');
+  }
 }
 
 async function reconnectBot() {
@@ -71,20 +79,31 @@ async function reconnectBot() {
 }
 
 async function addGroup() {
-  if (!newGroup.value.chatId || !newGroup.value.title) return;
-  await apiFetch('/telegram/groups', { method: 'POST', body: JSON.stringify(newGroup.value) });
-  newGroup.value = { chatId: '', title: '' };
-  emit('notify', 'Telegram group added');
-  emit('reload-telegram');
+  if (!newGroup.value.chatId || !newGroup.value.title) {
+    emit('notify', 'Both Group Chat ID and Group Name are required', 'error');
+    return;
+  }
+  try {
+    await apiFetch('/telegram/groups', { method: 'POST', body: JSON.stringify(newGroup.value) });
+    newGroup.value = { chatId: '', title: '' };
+    emit('notify', 'Telegram group added');
+    emit('reload-telegram');
+  } catch (err) {
+    emit('notify', err.message || 'Failed to add Telegram group', 'error');
+  }
 }
 
 async function toggleGroup(grp) {
-  await apiFetch(`/telegram/groups/${grp.id}`, {
-    method: 'PATCH',
-    body: JSON.stringify({ isEnabled: !grp.is_enabled }),
-  });
-  emit('notify', `${grp.title} ${grp.is_enabled ? 'disabled' : 'enabled'}`);
-  emit('reload-telegram');
+  try {
+    await apiFetch(`/telegram/groups/${grp.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ isEnabled: !grp.is_enabled }),
+    });
+    emit('notify', `${grp.title} ${grp.is_enabled ? 'disabled' : 'enabled'}`);
+    emit('reload-telegram');
+  } catch (err) {
+    emit('notify', err.message || 'Failed to update group', 'error');
+  }
 }
 
 function removeGroup(grp) {
@@ -135,7 +154,7 @@ async function authorizeFromEvent(evt) {
     <div class="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
       <div class="flex flex-wrap items-center justify-between gap-4">
         <div class="flex items-center gap-3.5">
-          <img v-if="botStatus.hasAvatar" :src="getAuthFileUrl('/telegram/avatar')" alt="Bot Avatar" class="h-12 w-12 rounded-full border border-slate-200 object-cover shadow-sm" />
+          <img v-if="botStatus.hasAvatar" :src="getAuthFileUrl(`/telegram/avatar?v=${encodeURIComponent(botStatus.startedAt || '')}`)" alt="Bot Avatar" class="h-12 w-12 rounded-full border border-slate-200 object-cover shadow-sm" />
           <div v-else class="flex h-12 w-12 items-center justify-center rounded-full bg-blue-100 text-blue-700">
             <Bot class="h-6 w-6" />
           </div>

@@ -1,6 +1,6 @@
 const crypto = require('crypto');
 const { config } = require('../config/env');
-const { getSetting } = require('./dailyReportService');
+const { getSettingSync } = require('./dailyReportService');
 const { emitDashboardEvent } = require('./eventBus');
 
 const recentBotEvents = [];
@@ -18,7 +18,7 @@ let botState = {
 };
 
 function getActiveBotToken() {
-  const dbToken = getSetting('telegram_bot_token', '');
+  const dbToken = getSettingSync('telegram_bot_token', '');
   return (dbToken || config.telegramBotToken || '').trim();
 }
 

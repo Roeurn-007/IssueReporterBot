@@ -12,6 +12,10 @@ export function setToken(token) {
   }
 }
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export async function apiFetch(path, options = {}) {
   const token = getToken();
   const headers = { ...(options.headers || {}) };
@@ -22,21 +26,44 @@ export async function apiFetch(path, options = {}) {
     headers['Content-Type'] = 'application/json';
   }
 
-  const res = await fetch(`${API_BASE}${path}`, {
-    ...options,
-    headers,
-  });
+  const method = String(options.method || 'GET').toUpperCase();
+  const maxRetries = method === 'GET' ? 2 : 0;
+  let lastError = null;
 
-  if (res.status === 401) {
-    setToken('');
-    window.dispatchEvent(new CustomEvent('auth-expired'));
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    try {
+      const res = await fetch(`${API_BASE}${path}`, {
+        ...options,
+        headers,
+      });
+
+      if (res.status === 401) {
+        setToken('');
+        window.dispatchEvent(new CustomEvent('auth-expired'));
+      }
+
+      if ((res.status === 502 || res.status === 503 || res.status === 504) && attempt < maxRetries) {
+        await sleep(2000 * (attempt + 1));
+        continue;
+      }
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || `Request failed (${res.status})`);
+      }
+      return data;
+    } catch (err) {
+      lastError = err;
+      const isNetworkWakeError = err instanceof TypeError;
+      if (isNetworkWakeError && attempt < maxRetries) {
+        await sleep(2000 * (attempt + 1));
+        continue;
+      }
+      throw err;
+    }
   }
 
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
-  }
-  return data;
+  throw lastError || new Error('Request failed');
 }
 
 export function getAuthFileUrl(path) {

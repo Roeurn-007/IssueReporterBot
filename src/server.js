@@ -8,6 +8,9 @@ const { config, ensureStorageDirs } = require('./config/env');
 const { initDatabase, closeDb } = require('./db/database');
 const { requireAuth } = require('./middleware/auth');
 const { eventBus } = require('./services/eventBus');
+const { loadSettingsCache } = require('./services/dailyReportService');
+const { ensureStorageBucket } = require('./services/storageService');
+const { attachWebSocketServer } = require('./services/realtimeServer');
 const { startTelegramBot, stopTelegramBot, getBotStatus, retryPendingAttachments } = require('./services/telegramBot');
 const { startAutoExportScheduler, stopAutoExportScheduler, checkAndRunAutoExport } = require('./services/autoExportScheduler');
 
@@ -17,9 +20,27 @@ const issuesRoutes = require('./routes/issues');
 const telegramRoutes = require('./routes/telegram');
 const settingsRoutes = require('./routes/settings');
 
+let initPromise = null;
+
+async function ensureAppInitialized() {
+  if (!initPromise) {
+    initPromise = (async () => {
+      ensureStorageDirs();
+      await initDatabase();
+      await loadSettingsCache();
+      await ensureStorageBucket().catch((err) => {
+        console.warn('[Startup] Supabase Storage bucket check skipped/failed:', err.message);
+      });
+    })().catch((err) => {
+      initPromise = null;
+      throw err;
+    });
+  }
+  return initPromise;
+}
+
 function createApp() {
   ensureStorageDirs();
-  initDatabase();
 
   const app = express();
   app.set('trust proxy', 1);
@@ -32,6 +53,15 @@ function createApp() {
   app.use(cors());
   app.use(express.json({ limit: '5mb' }));
 
+  app.use(async (req, res, next) => {
+    try {
+      await ensureAppInitialized();
+      next();
+    } catch (err) {
+      next(err);
+    }
+  });
+
   let lastHealthMaintenanceMs = 0;
 
   app.get('/api/health', (req, res) => {
@@ -43,12 +73,13 @@ function createApp() {
       timestamp: new Date().toISOString(),
     });
 
+    checkAndRunAutoExport().catch((err) => {
+      console.error('[Health] Auto-export catch-up error:', err.message);
+    });
+
     const nowMs = Date.now();
     if (nowMs - lastHealthMaintenanceMs >= 30000) {
       lastHealthMaintenanceMs = nowMs;
-      checkAndRunAutoExport().catch((err) => {
-        console.error('[Health] Auto-export catch-up error:', err.message);
-      });
       if (bot.status === 'error' && bot.tokenConfigured) {
         startTelegramBot().catch((err) => {
           console.error('[Health] Bot reconnect error:', err.message);
@@ -105,38 +136,53 @@ function createApp() {
     res.status(err.status || 500).json({ error: err.message || 'Internal server error' });
   });
 
+  const origListen = app.listen.bind(app);
+  app.listen = (...args) => {
+    const server = origListen(...args);
+    attachWebSocketServer(server);
+    return server;
+  };
+
   return app;
 }
 
 if (require.main === module) {
-  const app = createApp();
-  const server = app.listen(config.port, async () => {
-    console.log(`Daily Issue Report Server running at http://localhost:${config.port}`);
-    const botStatus = await startTelegramBot();
-    console.log(`Telegram Bot status: ${botStatus.status}${botStatus.username ? ` (@${botStatus.username})` : ''}`);
-    startAutoExportScheduler();
-    if (botStatus.tokenConfigured) {
-      retryPendingAttachments(10).catch(() => {});
-    }
-    checkAndRunAutoExport().catch((err) => {
-      console.error('[Startup] Auto-export catch-up error:', err.message);
-    });
-  });
+  ensureAppInitialized()
+    .then(() => {
+      const app = createApp();
+      const server = app.listen(config.port, async () => {
+        console.log(`Daily Issue Report Server running at http://localhost:${config.port}`);
+        const botStatus = await startTelegramBot();
+        console.log(`Telegram Bot status: ${botStatus.status}${botStatus.username ? ` (@${botStatus.username})` : ''}`);
+        startAutoExportScheduler();
+        if (botStatus.tokenConfigured) {
+          retryPendingAttachments(10).catch(() => {});
+        }
+        checkAndRunAutoExport().catch((err) => {
+          console.error('[Startup] Auto-export catch-up error:', err.message);
+        });
+      });
 
-  const shutdown = () => {
-    console.log('Shutting down...');
-    stopAutoExportScheduler();
-    stopTelegramBot();
-    server.close(() => {
-      closeDb();
-      process.exit(0);
-    });
-  };
+      const shutdown = () => {
+        console.log('Shutting down...');
+        stopAutoExportScheduler();
+        stopTelegramBot();
+        server.close(() => {
+          closeDb().finally(() => process.exit(0));
+        });
+      };
 
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+      process.on('SIGINT', shutdown);
+      process.on('SIGTERM', shutdown);
+    })
+    .catch((err) => {
+      console.error('[Startup] Fatal initialization error:', err);
+      process.exit(1);
+    });
 }
 
 module.exports = {
   createApp,
+  attachWebSocketServer,
+  ensureAppInitialized,
 };

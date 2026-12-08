@@ -4,9 +4,9 @@ const { DEFAULT_ERP_KEYWORDS } = require('../db/migrations');
 /**
  * Load configurable ERP keywords from settings.
  */
-function getErpKeywords() {
+async function getErpKeywords() {
   try {
-    const raw = getSetting('erp_keywords', null);
+    const raw = await getSetting('erp_keywords', null);
     if (!raw) return DEFAULT_ERP_KEYWORDS;
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) && parsed.length > 0 ? parsed : DEFAULT_ERP_KEYWORDS;
@@ -73,12 +73,12 @@ const WEEKDAY_MAP = {
 };
 
 /**
- * Resolve a weekday prefix like "Saturday 3:42PM" or "Yesterday 9:35AM" relative to referenceDateStr (YYYY-MM-DD).
- * Always resolves backward to the past (or same day if weekday matches today).
+ * Resolve a weekday prefix like "Saturday 3:42PM", "Yesterday 9:35AM", or "05/12/2026 4:18PM"
+ * relative to referenceDateStr (YYYY-MM-DD). Always resolves backward to the past (or same day if weekday matches).
  */
 function resolveRequestDateAndTime(rawTimeStr, referenceDateStr) {
   if (!rawTimeStr) {
-    return { requestDate: referenceDateStr, requestTime: null };
+    return { requestDate: referenceDateStr, requestTime: null, hasExplicitDate: false };
   }
 
   const cleaned = rawTimeStr
@@ -88,12 +88,33 @@ function resolveRequestDateAndTime(rawTimeStr, referenceDateStr) {
     .trim();
 
   const timeMatch = cleaned.match(/(\d{1,2}:\d{2}\s*(?:AM|PM)?)/i);
-  const pureTime = timeMatch ? timeMatch[1].replace(/\s+/g, ' ').toUpperCase() : cleaned;
+  const pureTime = timeMatch ? timeMatch[1].replace(/\s+/g, ' ').toUpperCase() : null;
 
   const lower = cleaned.toLowerCase();
   const [ry, rm, rd] = (referenceDateStr || '').split('-').map(Number);
   if (!ry || !rm || !rd) {
-    return { requestDate: referenceDateStr, requestTime: pureTime };
+    return { requestDate: referenceDateStr, requestTime: pureTime, hasExplicitDate: false };
+  }
+
+  const isoMatch = cleaned.match(/\b(\d{4})-(\d{2})-(\d{2})\b/);
+  if (isoMatch) {
+    return {
+      requestDate: `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`,
+      requestTime: pureTime,
+      hasExplicitDate: true,
+    };
+  }
+
+  const dmyMatch = cleaned.match(/\b(\d{1,2})[\/-](\d{1,2})[\/-](\d{4})\b/);
+  if (dmyMatch) {
+    const day = String(Number(dmyMatch[1])).padStart(2, '0');
+    const month = String(Number(dmyMatch[2])).padStart(2, '0');
+    const year = dmyMatch[3];
+    return {
+      requestDate: `${year}-${month}-${day}`,
+      requestTime: pureTime,
+      hasExplicitDate: true,
+    };
   }
 
   const refDate = new Date(Date.UTC(ry, rm - 1, rd));
@@ -104,6 +125,7 @@ function resolveRequestDateAndTime(rawTimeStr, referenceDateStr) {
     return {
       requestDate: target.toISOString().slice(0, 10),
       requestTime: pureTime,
+      hasExplicitDate: true,
     };
   }
 
@@ -115,6 +137,7 @@ function resolveRequestDateAndTime(rawTimeStr, referenceDateStr) {
       return {
         requestDate: target.toISOString().slice(0, 10),
         requestTime: pureTime,
+        hasExplicitDate: true,
       };
     }
   }
@@ -122,6 +145,7 @@ function resolveRequestDateAndTime(rawTimeStr, referenceDateStr) {
   return {
     requestDate: referenceDateStr,
     requestTime: pureTime,
+    hasExplicitDate: false,
   };
 }
 
@@ -144,8 +168,9 @@ function parseStructuredGroupCaption(text) {
 
   if (lines.length < 2) return null;
 
-  // Header line: "Group Name, Reported By, [Day,] Time[,]" OR "Group Name, Reported By (Time)"
-  const headerParts = lines[0]
+  // Header line: "Group Name, Reported By, [Day,] Time[,]" OR "(Group Name, Reported By, Time)"
+  const rawHeaderLine = lines[0].replace(/^\((.*)\)$/, '$1').trim();
+  const headerParts = rawHeaderLine
     .replace(/,+$/, '')
     .split(',')
     .map((p) => p.trim())
@@ -187,6 +212,7 @@ function parseStructuredGroupCaption(text) {
   let bodyLines = lines.slice(1);
   let status = 'New';
   let fixedTime = null;
+  let fixedTimeRaw = null;
   let fixDescription = null;
 
   if (bodyLines.length > 0) {
@@ -195,14 +221,20 @@ function parseStructuredGroupCaption(text) {
     const normFixTime = tm
       ? tm[1].replace(/(\d{1,2})\s*:\s*(\d{2})/g, '$1:$2').replace(/\s+/g, ' ').trim().toUpperCase()
       : null;
+    const statusTail = lastLine
+      .replace(/^(not yet fixed|not yet fix|not fixed|pending|fixed|solved|resolved|done)\b[:,.\s-]*/i, '')
+      .replace(/[.]+$/, '')
+      .trim();
     if (/^(not yet fix|not yet fixed|not fixed|pending)\b/i.test(lastLine)) {
       status = 'Pending';
       fixedTime = normFixTime;
+      fixedTimeRaw = statusTail || normFixTime;
       fixDescription = 'Not yet fix';
       bodyLines = bodyLines.slice(0, -1);
     } else if (/^(fixed|solved|resolved|done)\b/i.test(lastLine)) {
       status = 'Fixed';
       fixedTime = normFixTime;
+      fixedTimeRaw = statusTail || normFixTime;
       fixDescription = 'Fixed';
       bodyLines = bodyLines.slice(0, -1);
     }
@@ -217,6 +249,7 @@ function parseStructuredGroupCaption(text) {
     reason,
     status,
     fixedTime,
+    fixedTimeRaw,
     fixDescription,
   };
 }
@@ -225,19 +258,38 @@ function parseStructuredGroupCaption(text) {
  * Detect whether a message is a resolution/status update (e.g., "Fixed 10:17 AM.", "Fixed", "Solved", "Done").
  */
 function isResolutionMessage(text) {
-  if (!text) return { isResolution: false, extractedTime: null };
+  if (!text) return { isResolution: false, isPureResolution: false, extractedTime: null };
   const trimmed = text.trim();
+  if (
+    /\b(not\s+(?:yet\s+)?fix(?:ed)?|unfixed|need(?:s)?\s+(?:to\s+)?fix|can'?t\s+fix|cannot\s+fix|fixed\s+(?:asset|price|amount|rate|cost|fee|line|menu))\b/i.test(
+      trimmed
+    )
+  ) {
+    return { isResolution: false, isPureResolution: false, extractedTime: null };
+  }
   const resolutionRe = /^(fixed|solved|resolved|done|completed|closed|issue fixed|already fixed|ok fixed)\b/i;
   const containsFixTime = /\b(fixed|solved|resolved|done)\s*(?:at\s*)?\(?\s*(\d{1,2}:\d{2}\s*(?:AM|PM)?)\s*\)?/i;
+  const dayAndTimeRe =
+    /\b(?:fixed|solved|resolved|done)\s*(?:at\s*)?\(?\s*((?:(?:yesterday|monday|mon|tuesday|tue|tues|wednesday|wed|thursday|thu|thur|thurs|friday|fri|saturday|sat|sunday|sun|\d{4}-\d{2}-\d{2}|\d{1,2}[\/-]\d{1,2}[\/-]\d{4})[,\s]+)?\d{1,2}\s*:\s*\d{2}\s*(?:AM|PM)?)\s*\)?/i;
 
+  const dayTimeMatch = trimmed.match(dayAndTimeRe);
   const timeMatch = trimmed.match(containsFixTime);
-  if (resolutionRe.test(trimmed) || (trimmed.length <= 120 && /\b(fixed|solved|resolved)\b/i.test(trimmed))) {
+  const pureTimeMatch = dayTimeMatch ? dayTimeMatch[1].match(/(\d{1,2}\s*:\s*\d{2}\s*(?:AM|PM)?)/i) : null;
+  const extractedTime = pureTimeMatch
+    ? pureTimeMatch[1].replace(/(\d{1,2})\s*:\s*(\d{2})/g, '$1:$2').replace(/\s+/g, ' ').trim().toUpperCase()
+    : (timeMatch && timeMatch[2] ? timeMatch[2].trim().toUpperCase() : null);
+  const extractedTimeRaw = dayTimeMatch ? dayTimeMatch[1].trim() : extractedTime;
+  const startsWithResolution = resolutionRe.test(trimmed);
+  const isPureResolution = startsWithResolution && trimmed.length <= 80 && !trimmed.includes('\n');
+  if (startsWithResolution || (trimmed.length <= 120 && /\b(fixed|solved|resolved)\b/i.test(trimmed))) {
     return {
       isResolution: true,
-      extractedTime: timeMatch && timeMatch[2] ? timeMatch[2].trim().toUpperCase() : null,
+      isPureResolution,
+      extractedTime,
+      extractedTimeRaw,
     };
   }
-  return { isResolution: false, extractedTime: null };
+  return { isResolution: false, isPureResolution: false, extractedTime: null, extractedTimeRaw: null };
 }
 
 /**
@@ -267,8 +319,8 @@ function deriveIssueTitle(text, keywords) {
  * Extract structured issue fields from a Telegram message text.
  * Never invents fields that aren't in the message.
  */
-function extractIssueFields(text) {
-  const keywords = getErpKeywords();
+async function extractIssueFields(text) {
+  const keywords = await getErpKeywords();
   const cleanText = (text || '').trim();
   const structured = parseStructuredGroupCaption(cleanText);
 
@@ -281,7 +333,9 @@ function extractIssueFields(text) {
       soReference,
       matchedKeywords: [],
       isResolution: false,
+      isPureResolution: false,
       extractedFixTime: structured.fixedTime,
+      extractedFixTimeRaw: structured.fixedTimeRaw,
       structured,
     };
   }
@@ -300,7 +354,9 @@ function extractIssueFields(text) {
     soReference,
     matchedKeywords,
     isResolution: resolution.isResolution,
+    isPureResolution: resolution.isPureResolution,
     extractedFixTime: resolution.extractedTime,
+    extractedFixTimeRaw: resolution.extractedTimeRaw,
     structured: null,
   };
 }

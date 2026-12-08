@@ -92,10 +92,44 @@ function isAtOrPastTime(hhmm, timeZone = DEFAULT_TZ, now = new Date()) {
   return curH > targetH || (curH === targetH && curM >= targetM);
 }
 
+/**
+ * Add calendar days to a YYYY-MM-DD date string cleanly in UTC.
+ */
+function addDaysToDateStr(dateStr, days = 1) {
+  const [y, m, d] = String(dateStr).split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + days));
+  return dt.toISOString().slice(0, 10);
+}
+
+/**
+ * Compute the next valid reporting date (skipping weekends when collection_days === 'mon_fri').
+ */
+function getNextReportingDate(dateStr, collectionDays = 'everyday') {
+  let candidate = addDaysToDateStr(dateStr, 1);
+  if (collectionDays === 'mon_fri') {
+    for (let i = 0; i < 3; i += 1) {
+      const [y, m, d] = candidate.split('-').map(Number);
+      const dow = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
+      if (dow !== 0 && dow !== 6) break;
+      candidate = addDaysToDateStr(candidate, 1);
+    }
+  } else if (collectionDays === 'sat_sun') {
+    for (let i = 0; i < 6; i += 1) {
+      const [y, m, d] = candidate.split('-').map(Number);
+      const dow = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
+      if (dow === 0 || dow === 6) break;
+      candidate = addDaysToDateStr(candidate, 1);
+    }
+  }
+  return candidate;
+}
+
 module.exports = {
   DEFAULT_TZ,
   toZonedParts,
   getTodayReportingDate,
   formatReportingDate,
   isAtOrPastTime,
+  addDaysToDateStr,
+  getNextReportingDate,
 };

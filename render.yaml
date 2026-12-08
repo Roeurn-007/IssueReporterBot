@@ -27,3 +27,11 @@ services:
         value: Asia/Phnom_Penh
       - key: DEFAULT_EXPORT_TIME
         value: "14:30"
+      - key: DATABASE_URL
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SECRET_KEY
+        sync: false
+      - key: SUPABASE_STORAGE_BUCKET
+        value: issue-attachments

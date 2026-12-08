@@ -38,10 +38,15 @@ function buildResolvedIssueFields({
   const finalRequestTime = resolvedReq.requestTime || zoned.time12;
   const finalStatus = st ? st.status : (extracted.isResolution ? 'Fixed' : fallbackStatus);
   const finalFixDesc = st ? st.fixDescription : fallbackFixDesc;
+  const rawFixSpec = st ? st.fixedTimeRaw : extracted.extractedFixTimeRaw;
+  const resolvedFix = rawFixSpec ? resolveRequestDateAndTime(rawFixSpec, zoned.date) : null;
   const finalFixedTime = st
-    ? st.fixedTime
-    : (finalStatus === 'Fixed' ? (extracted.extractedFixTime || zoned.time12) : fallbackFixedTime);
-  const finalFixedDate = finalStatus === 'Fixed' || finalFixedTime ? (fallbackFixedDate || zoned.date) : null;
+    ? (resolvedFix?.requestTime || st.fixedTime)
+    : (finalStatus === 'Fixed' ? (resolvedFix?.requestTime || extracted.extractedFixTime || zoned.time12) : fallbackFixedTime);
+  const finalFixedDate =
+    finalStatus === 'Fixed' || finalFixedTime
+      ? (resolvedFix?.hasExplicitDate ? resolvedFix.requestDate : (fallbackFixedDate || zoned.date))
+      : null;
 
   return {
     finalGroupName,
@@ -81,7 +86,7 @@ async function ingestTelegramMessageInternal(msg, options = {}) {
   const { skipAuthGroupCheck = false, skipDownload = false, deferNetwork = false } = options;
   const db = getDb();
 
-  const check = evaluateIngestionPolicy(db, msg, skipAuthGroupCheck);
+  const check = await evaluateIngestionPolicy(db, msg, skipAuthGroupCheck);
   if (!check.proceed) {
     return check.response;
   }
@@ -109,24 +114,28 @@ async function ingestTelegramMessageInternal(msg, options = {}) {
     if (!msg.forwardedFromName && !msg.forwardedFromChat) unverifiedFields.push('original_sender');
   }
 
-  const extracted = extractIssueFields(text);
+  const extracted = await extractIssueFields(text);
   const attachmentIdsToDownload = [];
+  const autoApprove = (await getSetting('auto_approve_collected', 'false')) === 'true';
 
-  const result = withTransaction((tx) => {
-    ensureDailyReport(reportingDate);
+  const result = await withTransaction(async (tx) => {
+    await ensureDailyReport(reportingDate, tx);
 
     if (groupRow) {
-      tx.prepare(
+      await tx.run(
         `UPDATE telegram_groups
          SET title = COALESCE(NULLIF(?, ''), title),
              connection_status = 'connected',
              last_message_at = ?,
              updated_at = datetime('now')
-         WHERE chat_id = ?`
-      ).run(msg.groupTitle || '', zoned.isoUtc, chatId);
+         WHERE chat_id = ?`,
+        msg.groupTitle || '',
+        zoned.isoUtc,
+        chatId
+      );
     }
 
-    const { targetIssueId: resolvedId, messageRole, needsLinkReview } = resolveTargetIssue(tx, {
+    const { targetIssueId: resolvedId, messageRole, needsLinkReview } = await resolveTargetIssue(tx, {
       msg,
       chatId,
       reportingDate,
@@ -141,7 +150,7 @@ async function ingestTelegramMessageInternal(msg, options = {}) {
       action = messageRole === 'media' ? 'attached_media' : 'updated';
 
       if (messageRole === 'media' && text) {
-        const parentIssue = tx.prepare('SELECT * FROM issues WHERE id = ?').get(targetIssueId);
+        const parentIssue = await tx.get('SELECT * FROM issues WHERE id = ?', targetIssueId);
         if (parentIssue && (!parentIssue.reason || parentIssue.title === 'Screenshot Issue Report')) {
           const fields = buildResolvedIssueFields({
             extracted,
@@ -155,81 +164,116 @@ async function ingestTelegramMessageInternal(msg, options = {}) {
             fallbackFixedTime: parentIssue.fixed_time,
             fallbackFixedDate: parentIssue.fixed_date,
           });
-          tx.prepare(
+          await tx.run(
             `UPDATE issues
              SET title = ?, group_name = ?, reported_by = ?, reason = ?,
                  request_date = ?, request_time = ?, so_reference = COALESCE(?, so_reference),
                  status = ?, fix_description = ?, fixed_date = ?, fixed_time = ?,
                  original_message = ?, updated_at = datetime('now')
-             WHERE id = ?`
-          ).run(
-            extracted.title, fields.finalGroupName, fields.finalReporter, extracted.reason,
-            fields.finalRequestDate, fields.finalRequestTime, extracted.soReference,
-            fields.finalStatus, fields.finalFixDesc, fields.finalFixedDate, fields.finalFixedTime,
-            text, targetIssueId
+             WHERE id = ?`,
+            extracted.title,
+            fields.finalGroupName,
+            fields.finalReporter,
+            extracted.reason,
+            fields.finalRequestDate,
+            fields.finalRequestTime,
+            extracted.soReference,
+            fields.finalStatus,
+            fields.finalFixDesc,
+            fields.finalFixedDate,
+            fields.finalFixedTime,
+            text,
+            targetIssueId
           );
         }
       }
 
       if (messageRole === 'update') {
-        const existingIssue = tx.prepare('SELECT * FROM issues WHERE id = ?').get(targetIssueId);
+        const existingIssue = await tx.get('SELECT * FROM issues WHERE id = ?', targetIssueId);
         if (extracted.isResolution) {
-          const fixTime = extracted.extractedFixTime || zoned.time12;
-          tx.prepare(
+          const resolvedFix = extracted.extractedFixTimeRaw
+            ? resolveRequestDateAndTime(extracted.extractedFixTimeRaw, zoned.date)
+            : null;
+          const fixTime = resolvedFix?.requestTime || extracted.extractedFixTime || zoned.time12;
+          const fixDate = resolvedFix?.hasExplicitDate ? resolvedFix.requestDate : zoned.date;
+          const nextFixDesc = existingIssue?.fix_description
+            ? `${existingIssue.fix_description}\n${text}`
+            : text;
+          await tx.run(
             `UPDATE issues
              SET status = 'Fixed',
-                 fix_description = CASE
-                   WHEN fix_description IS NULL OR fix_description = '' THEN ?
-                   ELSE fix_description || char(10) || ?
-                 END,
+                 fix_description = ?,
                  fixed_date = ?, fixed_time = ?, updated_at = datetime('now')
-             WHERE id = ?`
-          ).run(text, text, zoned.date, fixTime, targetIssueId);
+             WHERE id = ?`,
+            nextFixDesc,
+            fixDate,
+            fixTime,
+            targetIssueId
+          );
 
-          tx.prepare(
+          await tx.run(
             `INSERT INTO issue_updates (issue_id, update_type, summary, previous_value, new_value, updated_by)
-             VALUES (?, 'resolution', ?, ?, 'Fixed', ?)`
-          ).run(targetIssueId, text, existingIssue.status, senderName);
+             VALUES (?, 'resolution', ?, ?, 'Fixed', ?)`,
+            targetIssueId,
+            text,
+            existingIssue?.status || null,
+            senderName
+          );
         } else if (text) {
-          tx.prepare(
+          await tx.run(
             `INSERT INTO issue_updates (issue_id, update_type, summary, previous_value, new_value, updated_by)
-             VALUES (?, 'follow_up', ?, NULL, ?, ?)`
-          ).run(targetIssueId, text, text, senderName);
-          tx.prepare(`UPDATE issues SET updated_at = datetime('now') WHERE id = ?`).run(targetIssueId);
+             VALUES (?, 'follow_up', ?, NULL, ?, ?)`,
+            targetIssueId,
+            text,
+            text,
+            senderName
+          );
+          await tx.run(`UPDATE issues SET updated_at = datetime('now') WHERE id = ?`, targetIssueId);
         }
       }
     } else {
-      const issueCode = generateIssueCode(tx, reportingDate);
+      const issueCode = await generateIssueCode(tx, reportingDate);
       const tgLink = buildTelegramLink(chatId, messageId, msg.groupUsername);
       const fields = buildResolvedIssueFields({ extracted, msg, groupName, senderName, isForwarded, zoned });
-      const autoApprove = getSetting('auto_approve_collected', 'false') === 'true';
       const initialReviewStatus = autoApprove ? 'Approved' : 'Pending Review';
 
-      const insertRes = tx
-        .prepare(
-          `INSERT INTO issues (
-            issue_code, reporting_date, title, group_id, group_name,
-            reported_by, reported_by_username, reported_by_telegram_id,
-            reason, request_date, request_time, so_reference,
-            status, fix_description, fixed_date, fixed_time,
-            original_message, telegram_message_link,
-            review_status, needs_link_review, is_forwarded, unverified_fields
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(
-          issueCode, reportingDate, extracted.title, chatId, fields.finalGroupName,
-          fields.finalReporter, msg.senderUsername || null, msg.senderId ? String(msg.senderId) : null,
-          extracted.reason, fields.finalRequestDate, fields.finalRequestTime, extracted.soReference,
-          fields.finalStatus, fields.finalFixDesc, fields.finalFixedDate, fields.finalFixedTime,
-          text, tgLink, initialReviewStatus, needsLinkReview, isForwarded ? 1 : 0,
-          unverifiedFields.length > 0 ? JSON.stringify(unverifiedFields) : null
-        );
+      const insertRes = await tx.run(
+        `INSERT INTO issues (
+          issue_code, reporting_date, title, group_id, group_name,
+          reported_by, reported_by_username, reported_by_telegram_id,
+          reason, request_date, request_time, so_reference,
+          status, fix_description, fixed_date, fixed_time,
+          original_message, telegram_message_link,
+          review_status, needs_link_review, is_forwarded, unverified_fields
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        issueCode,
+        reportingDate,
+        extracted.title,
+        chatId,
+        fields.finalGroupName,
+        fields.finalReporter,
+        msg.senderUsername || null,
+        msg.senderId ? String(msg.senderId) : null,
+        extracted.reason,
+        fields.finalRequestDate,
+        fields.finalRequestTime,
+        extracted.soReference,
+        fields.finalStatus,
+        fields.finalFixDesc,
+        fields.finalFixedDate,
+        fields.finalFixedTime,
+        text,
+        tgLink,
+        initialReviewStatus,
+        needsLinkReview,
+        isForwarded ? 1 : 0,
+        unverifiedFields.length > 0 ? JSON.stringify(unverifiedFields) : null
+      );
 
       targetIssueId = Number(insertRes.lastInsertRowid);
-      tx.prepare(
+      await tx.run(
         `INSERT INTO issue_updates (issue_id, update_type, summary, new_value, updated_by)
-         VALUES (?, 'created', ?, ?, ?)`
-      ).run(
+         VALUES (?, 'created', ?, ?, ?)`,
         targetIssueId,
         autoApprove ? 'Issue collected from Telegram (Auto-Approved)' : 'Issue collected from Telegram',
         'New',
@@ -237,30 +281,38 @@ async function ingestTelegramMessageInternal(msg, options = {}) {
       );
     }
 
-    const msgInsert = tx
-      .prepare(
-        `INSERT INTO telegram_messages (
-          chat_id, message_id, reply_to_message_id, media_group_id,
-          sender_id, sender_name, sender_username, message_text,
-          original_date_utc, reporting_date, is_forwarded,
-          forwarded_from_name, forwarded_from_chat,
-          forwarded_original_date_utc, forwarded_at_utc,
-          issue_id, message_role, raw_payload
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        chatId, messageId, msg.replyToMessageId ? Number(msg.replyToMessageId) : null,
-        msg.mediaGroupId ? String(msg.mediaGroupId) : null, msg.senderId ? String(msg.senderId) : null,
-        senderName, msg.senderUsername || null, text, zoned.isoUtc, reportingDate,
-        isForwarded ? 1 : 0, msg.forwardedFromName || null, msg.forwardedFromChat || null,
-        forwardOrigDateInput ? toZonedParts(forwardOrigDateInput, tz).isoUtc : null,
-        isForwarded ? toZonedParts(msgDateInput, tz).isoUtc : null,
-        targetIssueId, messageRole, msg.rawPayload ? JSON.stringify(msg.rawPayload) : null
-      );
+    const msgInsert = await tx.run(
+      `INSERT INTO telegram_messages (
+        chat_id, message_id, reply_to_message_id, media_group_id,
+        sender_id, sender_name, sender_username, message_text,
+        original_date_utc, reporting_date, is_forwarded,
+        forwarded_from_name, forwarded_from_chat,
+        forwarded_original_date_utc, forwarded_at_utc,
+        issue_id, message_role, raw_payload
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      chatId,
+      messageId,
+      msg.replyToMessageId ? Number(msg.replyToMessageId) : null,
+      msg.mediaGroupId ? String(msg.mediaGroupId) : null,
+      msg.senderId ? String(msg.senderId) : null,
+      senderName,
+      msg.senderUsername || null,
+      text,
+      zoned.isoUtc,
+      reportingDate,
+      isForwarded ? 1 : 0,
+      msg.forwardedFromName || null,
+      msg.forwardedFromChat || null,
+      forwardOrigDateInput ? toZonedParts(forwardOrigDateInput, tz).isoUtc : null,
+      isForwarded ? toZonedParts(msgDateInput, tz).isoUtc : null,
+      targetIssueId,
+      messageRole,
+      msg.rawPayload ? JSON.stringify(msg.rawPayload) : null
+    );
 
     const telegramMsgDbId = Number(msgInsert.lastInsertRowid);
-    attachmentIdsToDownload.push(...insertMessageAttachments(tx, targetIssueId, telegramMsgDbId, msg.photos || []));
-    markReportUpdated(reportingDate, zoned.isoUtc);
+    attachmentIdsToDownload.push(...(await insertMessageAttachments(tx, targetIssueId, telegramMsgDbId, msg.photos || [])));
+    await markReportUpdated(reportingDate, zoned.isoUtc, tx);
 
     return {
       action,
@@ -277,8 +329,7 @@ async function ingestTelegramMessageInternal(msg, options = {}) {
         await downloadAttachment(attId);
       }
     }
-    const reactMode = getSetting('react_on_collect', 'on_approve');
-    const autoApprove = getSetting('auto_approve_collected', 'false') === 'true';
+    const reactMode = await getSetting('react_on_collect', 'on_approve');
     const shouldReact =
       reactMode === 'on_collect' ||
       (result.action === 'created' && autoApprove && (reactMode === 'on_approve' || reactMode === 'true'));
@@ -320,4 +371,5 @@ async function ingestTelegramMessageInternal(msg, options = {}) {
 
 module.exports = {
   ingestTelegramMessage,
+  enqueueByChat,
 };

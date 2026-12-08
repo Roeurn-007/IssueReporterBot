@@ -16,6 +16,9 @@ export function useDashboardState() {
   const toasts = ref([]);
   const pendingDeletes = ref([]);
   const currentClock = ref('');
+  const lastLiveEvent = ref(null);
+  const wakingServer = ref(false);
+  const realtimeConnected = ref(false);
 
   const confirmState = ref({
     open: false,
@@ -39,6 +42,12 @@ export function useDashboardState() {
   });
 
   let eventSource = null;
+  let webSocket = null;
+  let wsReconnectTimer = null;
+  let wsRetryAttempt = 0;
+  let realtimeClosedManually = false;
+  let hadConnectedOnce = false;
+  let refreshDebounceTimer = null;
 
   function notify(msg, type = 'success') {
     const id = `${Date.now()}-${Math.random()}`;
@@ -152,44 +161,192 @@ export function useDashboardState() {
     }
   }
 
-  function connectSSE() {
+  function scheduleRefreshCurrentView() {
+    if (refreshDebounceTimer) clearTimeout(refreshDebounceTimer);
+    refreshDebounceTimer = setTimeout(() => {
+      refreshDebounceTimer = null;
+      refreshCurrentView().catch(() => {});
+    }, 150);
+  }
+
+  function handleRealtimeEvent(evt) {
+    if (!evt || !evt.type) return;
+    lastLiveEvent.value = evt;
+    if (
+      [
+        'issue_ingested',
+        'issue_created',
+        'issue_updated',
+        'issue_reviewed',
+        'issue_deleted',
+        'report_exported',
+        'report_deleted',
+      ].includes(evt.type)
+    ) {
+      notify(`Live update: ${evt.type.replace(/_/g, ' ')}`);
+      scheduleRefreshCurrentView();
+    } else if (evt.type === 'attachment_updated') {
+      scheduleRefreshCurrentView();
+    } else if (evt.type === 'settings_updated') {
+      apiFetch('/settings')
+        .then((res) => {
+          settings.value = res.settings || settings.value;
+          updateClock();
+        })
+        .catch(() => {});
+      scheduleRefreshCurrentView();
+    } else if (evt.type === 'auto_export_error') {
+      notify(`Auto-Export Telegram Error: ${evt.payload?.error || 'Failed to send'}`);
+    } else if (evt.type === 'bot_status') {
+      botStatus.value = evt.payload;
+    } else if (evt.type === 'bot_activity') {
+      const cur = Array.isArray(botStatus.value.recentEvents) ? botStatus.value.recentEvents : [];
+      botStatus.value = { ...botStatus.value, recentEvents: [evt.payload, ...cur].slice(0, 15) };
+    }
+  }
+
+  function handleVisibilityResume() {
+    if (document.visibilityState === 'visible' && getToken() && user.value) {
+      refreshCurrentView().catch(() => {});
+      if (!webSocket || webSocket.readyState === WebSocket.CLOSED) {
+        connectSSE();
+      }
+    }
+  }
+
+  function connectSSEFallback() {
     if (eventSource) eventSource.close();
     const token = getToken();
     if (!token) return;
     eventSource = new EventSource(`/api/events?token=${encodeURIComponent(token)}`);
+    eventSource.onopen = () => {
+      realtimeConnected.value = true;
+      if (hadConnectedOnce) {
+        scheduleRefreshCurrentView();
+      }
+      hadConnectedOnce = true;
+    };
     eventSource.onmessage = (e) => {
       try {
-        const evt = JSON.parse(e.data);
-        if (['issue_ingested', 'issue_created', 'issue_updated', 'issue_reviewed', 'report_exported'].includes(evt.type)) {
-          notify(`Live update: ${evt.type.replace('_', ' ')}`);
-          refreshCurrentView();
-        } else if (evt.type === 'auto_export_error') {
-          notify(`Auto-Export Telegram Error: ${evt.payload?.error || 'Failed to send'}`);
-        } else if (evt.type === 'bot_status') {
-          botStatus.value = evt.payload;
-        } else if (evt.type === 'bot_activity') {
-          const cur = Array.isArray(botStatus.value.recentEvents) ? botStatus.value.recentEvents : [];
-          botStatus.value = { ...botStatus.value, recentEvents: [evt.payload, ...cur].slice(0, 15) };
-        }
+        handleRealtimeEvent(JSON.parse(e.data));
       } catch {
         // ignore heartbeat
       }
     };
   }
 
+  function connectSSE() {
+    closeSSE();
+    realtimeClosedManually = false;
+    const token = getToken();
+    if (!token) return;
+
+    document.addEventListener('visibilitychange', handleVisibilityResume);
+
+    const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsUrl = `${wsProtocol}//${window.location.host}/api/ws?token=${encodeURIComponent(token)}`;
+    let openedThisSocket = false;
+
+    try {
+      const ws = new WebSocket(wsUrl);
+      webSocket = ws;
+
+      ws.onopen = () => {
+        openedThisSocket = true;
+        wsRetryAttempt = 0;
+        realtimeConnected.value = true;
+        if (hadConnectedOnce) {
+          scheduleRefreshCurrentView();
+        }
+        hadConnectedOnce = true;
+      };
+
+      ws.onmessage = (e) => {
+        try {
+          handleRealtimeEvent(JSON.parse(e.data));
+        } catch {
+          // ignore malformed frames
+        }
+      };
+
+      ws.onclose = () => {
+        if (webSocket === ws) webSocket = null;
+        realtimeConnected.value = false;
+        if (realtimeClosedManually || !getToken()) return;
+        if (!openedThisSocket && wsRetryAttempt >= 6) {
+          connectSSEFallback();
+          return;
+        }
+        const delays = [1500, 3000, 5000, 10000, 10000, 15000];
+        const delay = delays[Math.min(wsRetryAttempt, delays.length - 1)];
+        wsRetryAttempt += 1;
+        wsReconnectTimer = setTimeout(() => {
+          wsReconnectTimer = null;
+          if (!realtimeClosedManually && getToken()) {
+            connectSSE();
+          }
+        }, delay);
+      };
+
+      ws.onerror = () => {
+        // onclose handles reconnect / fallback
+      };
+    } catch {
+      connectSSEFallback();
+    }
+  }
+
   function closeSSE() {
-    if (eventSource) eventSource.close();
+    realtimeClosedManually = true;
+    realtimeConnected.value = false;
+    document.removeEventListener('visibilitychange', handleVisibilityResume);
+    if (refreshDebounceTimer) {
+      clearTimeout(refreshDebounceTimer);
+      refreshDebounceTimer = null;
+    }
+    if (wsReconnectTimer) {
+      clearTimeout(wsReconnectTimer);
+      wsReconnectTimer = null;
+    }
+    if (webSocket) {
+      try {
+        webSocket.close();
+      } catch {
+        // ignore
+      }
+      webSocket = null;
+    }
+    if (eventSource) {
+      eventSource.close();
+      eventSource = null;
+    }
   }
 
   async function checkAuth() {
     if (!getToken()) return;
+    wakingServer.value = true;
     try {
-      const res = await apiFetch('/auth/me');
+      let res = null;
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        try {
+          res = await apiFetch('/auth/me');
+          break;
+        } catch (err) {
+          if (!getToken()) return;
+          if (attempt < 4) {
+            await new Promise((r) => setTimeout(r, 5000));
+          } else {
+            throw err;
+          }
+        }
+      }
       user.value = res.user;
       await loadInitialData();
       connectSSE();
     } catch {
       user.value = null;
+    } finally {
+      wakingServer.value = false;
     }
   }
 
@@ -242,7 +399,8 @@ export function useDashboardState() {
   return {
     user, activeTab, selectedDate, activeDayData, reportsList,
     botStatus, botStatusLabel, botStatusBadgeClass, groups, settings,
-    backups, admins, toasts, pendingDeletes, currentClock, confirmState,
+    backups, admins, toasts, pendingDeletes, currentClock, confirmState, lastLiveEvent,
+    wakingServer, realtimeConnected,
     notify, askConfirm, handleConfirmOk, updateClock,
     loadInitialData, loadDay, loadTelegramData, loadSettingsData,
     refreshCurrentView, switchTab, checkAuth, onAuthenticated,

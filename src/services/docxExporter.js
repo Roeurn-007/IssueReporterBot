@@ -6,6 +6,7 @@ const { withTransaction } = require('../db/database');
 const { formatReportingDate, toZonedParts } = require('../utils/timezone');
 const { getSetting, getTimezone } = require('./dailyReportService');
 const { COLUMNS, getIssuesForExport, getNextExportVersion } = require('./reportQueryService');
+const { uploadFileToStorage } = require('./storageService');
 const {
   buildTableHeaderRow,
   buildIssueDataRows,
@@ -26,10 +27,10 @@ async function generateWordReport(reportingDate, options = {}) {
     exportedBy = 'Admin',
   } = options;
 
-  const tz = getTimezone();
-  const reportTitle = getSetting('report_title', 'ISSUE REPORT TRACKER');
-  const issues = getIssuesForExport(reportingDate, { includePendingReview, selectedIssueIds });
-  const version = getNextExportVersion(reportingDate, 'docx');
+  const tz = await getTimezone();
+  const reportTitle = await getSetting('report_title', 'ISSUE REPORT TRACKER');
+  const issues = await getIssuesForExport(reportingDate, { includePendingReview, selectedIssueIds });
+  const version = await getNextExportVersion(reportingDate, 'docx');
   const filename = `Daily_Issue_Report_${reportingDate}_v${version}.docx`;
   const filePath = path.join(config.paths.exports, filename);
   const generatedZoned = toZonedParts(new Date(), tz);
@@ -62,37 +63,43 @@ async function generateWordReport(reportingDate, options = {}) {
 
   const buffer = await Packer.toBuffer(doc);
   fs.writeFileSync(filePath, buffer);
+  await uploadFileToStorage(
+    `exports/${filename}`,
+    buffer,
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+  ).catch((err) => {
+    console.warn('[DocxExporter] Supabase upload skipped/failed:', err.message);
+  });
 
   const issueIds = issues.map((i) => i.id);
-  const exportRecord = withTransaction((tx) => {
-    const insertRes = tx
-      .prepare(
-        `INSERT INTO export_history (
-          reporting_date, version, format, export_type, filename, file_path,
-          include_screenshots, issue_count, included_issue_ids, exported_by, is_outdated
-        ) VALUES (?, ?, 'docx', ?, ?, ?, ?, ?, ?, ?, 0)`
-      )
-      .run(
-        reportingDate,
-        version,
-        exportType,
-        filename,
-        filePath,
-        includeScreenshots ? 1 : 0,
-        issues.length,
-        JSON.stringify(issueIds),
-        exportedBy
-      );
+  const exportRecord = await withTransaction(async (tx) => {
+    const insertRes = await tx.run(
+      `INSERT INTO export_history (
+        reporting_date, version, format, export_type, filename, file_path,
+        include_screenshots, issue_count, included_issue_ids, exported_by, is_outdated
+      ) VALUES (?, ?, 'docx', ?, ?, ?, ?, ?, ?, ?, 0)`,
+      reportingDate,
+      version,
+      exportType,
+      filename,
+      filePath,
+      includeScreenshots ? 1 : 0,
+      issues.length,
+      JSON.stringify(issueIds),
+      exportedBy
+    );
 
-    tx.prepare(
+    await tx.run(
       `UPDATE daily_reports
        SET last_exported_at = ?,
            has_updates_after_export = 0,
            updated_at = datetime('now')
-       WHERE reporting_date = ?`
-    ).run(generatedZoned.isoUtc, reportingDate);
+       WHERE reporting_date = ?`,
+      generatedZoned.isoUtc,
+      reportingDate
+    );
 
-    return tx.prepare('SELECT * FROM export_history WHERE id = ?').get(Number(insertRes.lastInsertRowid));
+    return tx.get('SELECT * FROM export_history WHERE id = ?', Number(insertRes.lastInsertRowid));
   });
 
   return {

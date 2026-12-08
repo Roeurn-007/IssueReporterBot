@@ -7,6 +7,11 @@ const { getDb } = require('../db/database');
 const { getSetting } = require('./dailyReportService');
 const { emitDashboardEvent } = require('./eventBus');
 const { getActiveBotToken } = require('./telegramState');
+const {
+  uploadFileToStorage,
+  ensureLocalAttachmentFile,
+  ensureLocalExportFile,
+} = require('./storageService');
 
 const ipv4Agent = new https.Agent({ family: 4, keepAlive: true });
 
@@ -136,7 +141,7 @@ async function getTelegramFileUrlIPv4(fileId) {
  */
 async function downloadAttachment(attachmentId) {
   const db = getDb();
-  const att = db.prepare('SELECT * FROM issue_attachments WHERE id = ?').get(attachmentId);
+  const att = await db.get('SELECT * FROM issue_attachments WHERE id = ?', attachmentId);
   if (!att) throw new Error('Attachment not found');
 
   if (!att.telegram_file_id) {
@@ -144,15 +149,16 @@ async function downloadAttachment(attachmentId) {
   }
 
   if (!getActiveBotToken()) {
-    db.prepare(
+    await db.run(
       `UPDATE issue_attachments
        SET download_status = 'failed',
            retry_count = retry_count + 1,
            error_message = 'Telegram bot is in standby mode (no token configured)',
            updated_at = datetime('now')
-       WHERE id = ?`
-    ).run(attachmentId);
-    return db.prepare('SELECT * FROM issue_attachments WHERE id = ?').get(attachmentId);
+       WHERE id = ?`,
+      attachmentId
+    );
+    return db.get('SELECT * FROM issue_attachments WHERE id = ?', attachmentId);
   }
 
   try {
@@ -167,8 +173,14 @@ async function downloadAttachment(attachmentId) {
     const fileName = `issue_${att.issue_id}_${att.id}_${crypto.randomBytes(4).toString('hex')}${ext}`;
     const fullPath = path.join(config.paths.screenshots, fileName);
     fs.writeFileSync(fullPath, buffer);
+    const mimeType = ext === '.png' ? 'image/png' : 'image/jpeg';
 
-    db.prepare(
+    const remotePath = await uploadFileToStorage(`screenshots/${fileName}`, buffer, mimeType).catch((err) => {
+      console.warn('[TelegramApi] Supabase screenshot upload skipped/failed:', err.message);
+      return null;
+    });
+
+    await db.run(
       `UPDATE issue_attachments
        SET file_name = ?,
            file_path = ?,
@@ -177,40 +189,46 @@ async function downloadAttachment(attachmentId) {
            download_status = 'downloaded',
            error_message = NULL,
            updated_at = datetime('now')
-       WHERE id = ?`
-    ).run(fileName, fullPath, buffer.length, ext === '.png' ? 'image/png' : 'image/jpeg', attachmentId);
+       WHERE id = ?`,
+      fileName,
+      remotePath || fullPath,
+      buffer.length,
+      mimeType,
+      attachmentId
+    );
 
     emitDashboardEvent('attachment_updated', { issueId: att.issue_id, attachmentId });
   } catch (err) {
-    db.prepare(
+    await db.run(
       `UPDATE issue_attachments
        SET download_status = 'failed',
            retry_count = retry_count + 1,
            error_message = ?,
            updated_at = datetime('now')
-       WHERE id = ?`
-    ).run(err.message, attachmentId);
+       WHERE id = ?`,
+      err.message,
+      attachmentId
+    );
   }
 
-  return db.prepare('SELECT * FROM issue_attachments WHERE id = ?').get(attachmentId);
+  return db.get('SELECT * FROM issue_attachments WHERE id = ?', attachmentId);
 }
 
 /**
  * React with ❤️ on the original Telegram messages for exported issues so the team sees they were collected.
  */
 async function reactHeartToIssues(issueIds = []) {
-  const reactMode = getSetting('react_on_collect', 'on_approve');
+  const reactMode = await getSetting('react_on_collect', 'on_approve');
   if (reactMode === 'disabled' || reactMode === 'false' || !getActiveBotToken() || !Array.isArray(issueIds) || issueIds.length === 0) {
     return;
   }
   const db = getDb();
   const placeholders = issueIds.map(() => '?').join(',');
-  const msgs = db
-    .prepare(
-      `SELECT DISTINCT chat_id, message_id FROM telegram_messages
-       WHERE issue_id IN (${placeholders}) AND message_role = 'issue'`
-    )
-    .all(...issueIds);
+  const msgs = await db.all(
+    `SELECT DISTINCT chat_id, message_id FROM telegram_messages
+     WHERE issue_id IN (${placeholders}) AND message_role = 'issue'`,
+    ...issueIds
+  );
 
   for (const m of msgs) {
     try {
@@ -231,10 +249,13 @@ async function sendToTelegramGroup(chatId, text, localImagePath = null) {
   if (!getActiveBotToken()) {
     throw new Error('Telegram bot token is not configured');
   }
-  if (localImagePath && fs.existsSync(localImagePath)) {
-    const fileBuffer = fs.readFileSync(localImagePath);
+  const resolvedImagePath = localImagePath
+    ? await ensureLocalAttachmentFile({ file_path: localImagePath, file_name: path.basename(localImagePath) })
+    : null;
+  if (resolvedImagePath && fs.existsSync(resolvedImagePath)) {
+    const fileBuffer = fs.readFileSync(resolvedImagePath);
     const caption = (text || '').slice(0, 1024);
-    const ext = path.extname(localImagePath).toLowerCase();
+    const ext = path.extname(resolvedImagePath).toLowerCase();
     const contentType = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
     return callTelegramApiIPv4('sendPhoto', {
       fields: {
@@ -243,7 +264,7 @@ async function sendToTelegramGroup(chatId, text, localImagePath = null) {
       },
       file: {
         fieldName: 'photo',
-        filename: path.basename(localImagePath),
+        filename: path.basename(resolvedImagePath),
         contentType,
         buffer: fileBuffer,
       },
@@ -258,7 +279,11 @@ async function sendToTelegramGroup(chatId, text, localImagePath = null) {
 }
 
 async function sendDocumentToTelegramGroup(chatId, filePath, filename, caption = '') {
-  if (!filePath || !fs.existsSync(filePath)) {
+  if (!filePath) {
+    throw new Error('Export file not found on disk');
+  }
+  const resolvedPath = await ensureLocalExportFile({ file_path: filePath, filename: filename || path.basename(filePath) });
+  if (!resolvedPath || !fs.existsSync(resolvedPath)) {
     throw new Error('Export file not found on disk');
   }
   return callTelegramApiIPv4('sendDocument', {
@@ -270,7 +295,7 @@ async function sendDocumentToTelegramGroup(chatId, filePath, filename, caption =
       fieldName: 'document',
       filename,
       contentType: 'application/octet-stream',
-      buffer: fs.readFileSync(filePath),
+      buffer: fs.readFileSync(resolvedPath),
     },
   });
 }
@@ -281,15 +306,14 @@ async function sendDocumentToTelegramGroup(chatId, filePath, filename, caption =
 async function retryPendingAttachments(limit = 10) {
   if (!getActiveBotToken()) return 0;
   const db = getDb();
-  const rows = db
-    .prepare(
-      `SELECT id FROM issue_attachments
-       WHERE telegram_file_id IS NOT NULL
-         AND download_status IN ('pending', 'failed')
-         AND retry_count < 3
-       ORDER BY id DESC LIMIT ?`
-    )
-    .all(limit);
+  const rows = await db.all(
+    `SELECT id FROM issue_attachments
+     WHERE telegram_file_id IS NOT NULL
+       AND download_status IN ('pending', 'failed')
+       AND retry_count < 3
+     ORDER BY id DESC LIMIT ?`,
+    limit
+  );
 
   let recovered = 0;
   for (const r of rows) {

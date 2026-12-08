@@ -1,20 +1,10 @@
+const fs = require('fs');
 const path = require('path');
 const ExcelJS = require('exceljs');
 const { config } = require('../config/env');
-const { getDb, withTransaction } = require('../db/database');
-const { getIssuesForExport } = require('./docxExporter');
-
-function getNextExcelVersion(reportingDate) {
-  const db = getDb();
-  const row = db
-    .prepare(
-      `SELECT COALESCE(MAX(version), 0) AS max_ver
-       FROM export_history
-       WHERE reporting_date = ? AND format = 'xlsx'`
-    )
-    .get(reportingDate);
-  return Number(row?.max_ver || 0) + 1;
-}
+const { withTransaction } = require('../db/database');
+const { getIssuesForExport, getNextExportVersion } = require('./reportQueryService');
+const { uploadFileToStorage } = require('./storageService');
 
 /**
  * Generate an Excel (.xlsx) report for a given reporting date.
@@ -26,8 +16,8 @@ async function generateExcelReport(reportingDate, options = {}) {
     exportedBy = 'Admin',
   } = options;
 
-  const issues = getIssuesForExport(reportingDate, { includePendingReview, selectedIssueIds });
-  const version = getNextExcelVersion(reportingDate);
+  const issues = await getIssuesForExport(reportingDate, { includePendingReview, selectedIssueIds });
+  const version = await getNextExportVersion(reportingDate, 'xlsx');
   const filename = `Daily_Issue_Report_${reportingDate}_v${version}.xlsx`;
   const filePath = path.join(config.paths.exports, filename);
 
@@ -76,19 +66,31 @@ async function generateExcelReport(reportingDate, options = {}) {
   }
 
   await workbook.xlsx.writeFile(filePath);
+  await uploadFileToStorage(
+    `exports/${filename}`,
+    fs.readFileSync(filePath),
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+  ).catch((err) => {
+    console.warn('[ExcelExporter] Supabase upload skipped/failed:', err.message);
+  });
 
   const issueIds = issues.map((i) => i.id);
-  const exportRecord = withTransaction((tx) => {
-    const res = tx
-      .prepare(
-        `INSERT INTO export_history (
-          reporting_date, version, format, export_type, filename, file_path,
-          include_screenshots, issue_count, included_issue_ids, exported_by, is_outdated
-        ) VALUES (?, ?, 'xlsx', 'excel', ?, ?, 0, ?, ?, ?, 0)`
-      )
-      .run(reportingDate, version, filename, filePath, issues.length, JSON.stringify(issueIds), exportedBy);
+  const exportRecord = await withTransaction(async (tx) => {
+    const res = await tx.run(
+      `INSERT INTO export_history (
+        reporting_date, version, format, export_type, filename, file_path,
+        include_screenshots, issue_count, included_issue_ids, exported_by, is_outdated
+      ) VALUES (?, ?, 'xlsx', 'excel', ?, ?, 0, ?, ?, ?, 0)`,
+      reportingDate,
+      version,
+      filename,
+      filePath,
+      issues.length,
+      JSON.stringify(issueIds),
+      exportedBy
+    );
 
-    return tx.prepare('SELECT * FROM export_history WHERE id = ?').get(Number(res.lastInsertRowid));
+    return tx.get('SELECT * FROM export_history WHERE id = ?', Number(res.lastInsertRowid));
   });
 
   return {

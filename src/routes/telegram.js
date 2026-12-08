@@ -14,6 +14,7 @@ const {
   ingestTelegramMessage,
   sendToTelegramGroup,
 } = require('../services/telegramBot');
+const { uploadFileToStorage } = require('../services/storageService');
 
 const upload = multer({
   storage: multer.diskStorage({
@@ -81,77 +82,94 @@ router.post('/token', async (req, res) => {
   res.json({ bot: status });
 });
 
-router.get('/groups', (req, res) => {
-  const db = getDb();
-  const groups = db.prepare('SELECT * FROM telegram_groups ORDER BY id DESC').all();
-  res.json({
-    groups: groups.map((g) => ({
-      ...g,
-      is_enabled: Boolean(g.is_enabled),
-    })),
-  });
+router.get('/groups', async (req, res, next) => {
+  try {
+    const db = getDb();
+    const groups = await db.all('SELECT * FROM telegram_groups ORDER BY id DESC');
+    res.json({
+      groups: groups.map((g) => ({
+        ...g,
+        is_enabled: Boolean(g.is_enabled),
+      })),
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
-router.post('/groups', (req, res) => {
-  const { chatId, title, groupType = 'supergroup' } = req.body || {};
-  if (!chatId || !title) {
-    return res.status(400).json({ error: 'chatId and title are required' });
-  }
+router.post('/groups', async (req, res, next) => {
+  try {
+    const { chatId, title, groupType = 'supergroup' } = req.body || {};
+    if (!chatId || !title) {
+      return res.status(400).json({ error: 'chatId and title are required' });
+    }
 
-  const db = getDb();
-  const existing = db.prepare('SELECT id FROM telegram_groups WHERE chat_id = ?').get(String(chatId).trim());
-  if (existing) {
-    return res.status(409).json({ error: 'Group with this Chat ID already exists' });
-  }
+    const db = getDb();
+    const existing = await db.get('SELECT id FROM telegram_groups WHERE chat_id = ?', String(chatId).trim());
+    if (existing) {
+      return res.status(409).json({ error: 'Group with this Chat ID already exists' });
+    }
 
-  const resInsert = db
-    .prepare(
+    const resInsert = await db.run(
       `INSERT INTO telegram_groups (chat_id, title, group_type, is_enabled, connection_status)
-       VALUES (?, ?, ?, 1, 'authorized')`
-    )
-    .run(String(chatId).trim(), String(title).trim(), groupType);
-
-  const created = db
-    .prepare('SELECT * FROM telegram_groups WHERE id = ?')
-    .get(Number(resInsert.lastInsertRowid));
-  res.status(201).json({ group: { ...created, is_enabled: Boolean(created.is_enabled) } });
-});
-
-router.patch('/groups/:id', (req, res) => {
-  const id = Number(req.params.id);
-  const { isEnabled, title } = req.body || {};
-  const db = getDb();
-  const existing = db.prepare('SELECT * FROM telegram_groups WHERE id = ?').get(id);
-  if (!existing) {
-    return res.status(404).json({ error: 'Group not found' });
-  }
-
-  if (typeof isEnabled === 'boolean') {
-    db.prepare(`UPDATE telegram_groups SET is_enabled = ?, updated_at = datetime('now') WHERE id = ?`).run(
-      isEnabled ? 1 : 0,
-      id
-    );
-  }
-  if (title) {
-    db.prepare(`UPDATE telegram_groups SET title = ?, updated_at = datetime('now') WHERE id = ?`).run(
+       VALUES (?, ?, ?, 1, 'authorized')`,
+      String(chatId).trim(),
       String(title).trim(),
-      id
+      groupType
     );
-  }
 
-  const updated = db.prepare('SELECT * FROM telegram_groups WHERE id = ?').get(id);
-  res.json({ group: { ...updated, is_enabled: Boolean(updated.is_enabled) } });
+    const created = await db.get('SELECT * FROM telegram_groups WHERE id = ?', Number(resInsert.lastInsertRowid));
+    res.status(201).json({ group: { ...created, is_enabled: Boolean(created.is_enabled) } });
+  } catch (err) {
+    next(err);
+  }
 });
 
-router.delete('/groups/:id', (req, res) => {
-  const id = Number(req.params.id);
-  const db = getDb();
-  const existing = db.prepare('SELECT * FROM telegram_groups WHERE id = ?').get(id);
-  if (!existing) {
-    return res.status(404).json({ error: 'Group not found' });
+router.patch('/groups/:id', async (req, res, next) => {
+  try {
+    const id = Number(req.params.id);
+    const { isEnabled, title } = req.body || {};
+    const db = getDb();
+    const existing = await db.get('SELECT * FROM telegram_groups WHERE id = ?', id);
+    if (!existing) {
+      return res.status(404).json({ error: 'Group not found' });
+    }
+
+    if (typeof isEnabled === 'boolean') {
+      await db.run(
+        `UPDATE telegram_groups SET is_enabled = ?, updated_at = datetime('now') WHERE id = ?`,
+        isEnabled ? 1 : 0,
+        id
+      );
+    }
+    if (title) {
+      await db.run(
+        `UPDATE telegram_groups SET title = ?, updated_at = datetime('now') WHERE id = ?`,
+        String(title).trim(),
+        id
+      );
+    }
+
+    const updated = await db.get('SELECT * FROM telegram_groups WHERE id = ?', id);
+    res.json({ group: { ...updated, is_enabled: Boolean(updated.is_enabled) } });
+  } catch (err) {
+    next(err);
   }
-  db.prepare('DELETE FROM telegram_groups WHERE id = ?').run(id);
-  res.json({ deleted: true });
+});
+
+router.delete('/groups/:id', async (req, res, next) => {
+  try {
+    const id = Number(req.params.id);
+    const db = getDb();
+    const existing = await db.get('SELECT * FROM telegram_groups WHERE id = ?', id);
+    if (!existing) {
+      return res.status(404).json({ error: 'Group not found' });
+    }
+    await db.run('DELETE FROM telegram_groups WHERE id = ?', id);
+    res.json({ deleted: true });
+  } catch (err) {
+    next(err);
+  }
 });
 
 /**
@@ -197,14 +215,24 @@ router.post('/ingest-manual', manualUpload, async (req, res) => {
       }
     }
 
-    const photos = files.length > 0
-      ? files.map((f) => ({
-          localPath: f.path,
+    const photos = [];
+    if (files.length > 0) {
+      for (const f of files) {
+        const remotePath = await uploadFileToStorage(
+          `screenshots/${f.filename}`,
+          fs.readFileSync(f.path),
+          f.mimetype
+        ).catch(() => null);
+        photos.push({
+          localPath: remotePath || f.path,
           fileName: f.filename,
           mimeType: f.mimetype,
           fileSize: f.size,
-        }))
-      : payload.photos || [];
+        });
+      }
+    } else if (Array.isArray(payload.photos)) {
+      photos.push(...payload.photos);
+    }
 
     const result = await ingestTelegramMessage(
       {

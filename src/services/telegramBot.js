@@ -41,6 +41,7 @@ const {
 
 let botInstance = null;
 let manualStopRequested = false;
+let botStartPromise = null;
 
 function syncBotAvatarInBackground(bot, userId) {
   setImmediate(async () => {
@@ -122,18 +123,20 @@ function createTelegrafBot(token) {
     }
   });
 
-  bot.on('migrate_to_chat_id', (ctx) => {
+  bot.on('migrate_to_chat_id', async (ctx) => {
     try {
       const oldId = String(ctx.chat?.id || '');
       const newId = ctx.message?.migrate_to_chat_id ? String(ctx.message.migrate_to_chat_id) : '';
       if (oldId && newId) {
         const db = getDb();
-        const existingOld = db.prepare('SELECT id FROM telegram_groups WHERE chat_id = ?').get(oldId);
-        const existingNew = db.prepare('SELECT id FROM telegram_groups WHERE chat_id = ?').get(newId);
+        const existingOld = await db.get('SELECT id FROM telegram_groups WHERE chat_id = ?', oldId);
+        const existingNew = await db.get('SELECT id FROM telegram_groups WHERE chat_id = ?', newId);
         if (existingOld && !existingNew) {
-          db.prepare(
-            `UPDATE telegram_groups SET chat_id = ?, group_type = 'supergroup', updated_at = datetime('now') WHERE id = ?`
-          ).run(newId, existingOld.id);
+          await db.run(
+            `UPDATE telegram_groups SET chat_id = ?, group_type = 'supergroup', updated_at = datetime('now') WHERE id = ?`,
+            newId,
+            existingOld.id
+          );
         }
       }
     } catch (err) {
@@ -169,11 +172,22 @@ function createTelegrafBot(token) {
  * Start or reload the Telegraf bot. Uses Webhook mode on Render/HTTPS or Polling with 409/network auto-retry.
  */
 async function startTelegramBot(overrideToken = null) {
+  if (botStartPromise && overrideToken === null) {
+    return botStartPromise;
+  }
+  const run = startTelegramBotInternal(overrideToken).finally(() => {
+    if (botStartPromise === run) botStartPromise = null;
+  });
+  botStartPromise = run;
+  return run;
+}
+
+async function startTelegramBotInternal(overrideToken = null) {
   manualStopRequested = false;
   clearPollingRetry();
 
   if (overrideToken !== null) {
-    setSetting('telegram_bot_token', overrideToken.trim());
+    await setSetting('telegram_bot_token', overrideToken.trim());
   }
 
   if (botInstance) {
@@ -294,6 +308,9 @@ async function startTelegramBot(overrideToken = null) {
 async function handleTelegramWebhookUpdate(update) {
   if (!update || typeof update !== 'object') {
     throw new Error('Invalid Telegram update payload');
+  }
+  if (botStartPromise) {
+    await botStartPromise.catch(() => {});
   }
   if (markAndCheckWebhookUpdateProcessed(update.update_id)) {
     return { duplicateUpdateId: true };

@@ -1,4 +1,5 @@
 const { getDb } = require('../db/database');
+const { ensureLocalAttachmentFile } = require('./storageService');
 
 const COLUMNS = [
   { key: 'row_no', label: 'No', widthPct: 5 },
@@ -11,17 +12,16 @@ const COLUMNS = [
   { key: 'fix_status_display', label: 'Status', widthPct: 8 },
 ];
 
-function getIssuesForExport(reportingDate, options = {}) {
+async function getIssuesForExport(reportingDate, options = {}) {
   const db = getDb();
   const { includePendingReview = false, selectedIssueIds = null } = options;
 
-  let rows = db
-    .prepare(
-      `SELECT * FROM issues
-       WHERE reporting_date = ?
-       ORDER BY id ASC`
-    )
-    .all(reportingDate);
+  let rows = await db.all(
+    `SELECT * FROM issues
+     WHERE reporting_date = ?
+     ORDER BY id ASC`,
+    reportingDate
+  );
 
   if (Array.isArray(selectedIssueIds) && selectedIssueIds.length > 0) {
     const idSet = new Set(selectedIssueIds.map(Number));
@@ -37,14 +37,28 @@ function getIssuesForExport(reportingDate, options = {}) {
       (str || '').trim()
     );
 
+  const attByIssue = new Map();
+  if (rows.length > 0) {
+    const ids = rows.map((r) => r.id);
+    const placeholders = ids.map(() => '?').join(',');
+    const rawAttachments = await db.all(
+      `SELECT * FROM issue_attachments
+       WHERE issue_id IN (${placeholders}) AND download_status = 'downloaded'
+       ORDER BY id ASC`,
+      ...ids
+    );
+    const resolvedPaths = await Promise.all(rawAttachments.map((att) => ensureLocalAttachmentFile(att)));
+    rawAttachments.forEach((att, idx) => {
+      if (!attByIssue.has(att.issue_id)) attByIssue.set(att.issue_id, []);
+      attByIssue.get(att.issue_id).push({
+        ...att,
+        file_path: resolvedPaths[idx] || att.file_path,
+      });
+    });
+  }
+
   return rows.map((issue) => {
-    const attachments = db
-      .prepare(
-        `SELECT * FROM issue_attachments
-         WHERE issue_id = ? AND download_status = 'downloaded'
-         ORDER BY id ASC`
-      )
-      .all(issue.id);
+    const attachments = attByIssue.get(issue.id) || [];
 
     const requestDisplay = hasDayOrDate(issue.request_time)
       ? issue.request_time.trim()
@@ -70,15 +84,15 @@ function getIssuesForExport(reportingDate, options = {}) {
   });
 }
 
-function getNextExportVersion(reportingDate, format = 'docx') {
+async function getNextExportVersion(reportingDate, format = 'docx') {
   const db = getDb();
-  const row = db
-    .prepare(
-      `SELECT COALESCE(MAX(version), 0) AS max_ver
-       FROM export_history
-       WHERE reporting_date = ? AND format = ?`
-    )
-    .get(reportingDate, format);
+  const row = await db.get(
+    `SELECT COALESCE(MAX(version), 0) AS max_ver
+     FROM export_history
+     WHERE reporting_date = ? AND format = ?`,
+    reportingDate,
+    format
+  );
   return Number(row?.max_ver || 0) + 1;
 }
 

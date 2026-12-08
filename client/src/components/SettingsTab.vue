@@ -23,11 +23,22 @@ const emit = defineEmits([
 
 const newAdmin = ref({ username: '', displayName: '', password: '' });
 const showAdminPassword = ref(false);
+const savingSettings = ref(false);
 
 async function saveSettings() {
-  await apiFetch('/settings', { method: 'PUT', body: JSON.stringify(props.settings) });
-  emit('update-clock');
-  emit('notify', 'Settings saved successfully');
+  if (savingSettings.value) return;
+  savingSettings.value = true;
+  try {
+    await apiFetch('/settings', { method: 'PUT', body: JSON.stringify(props.settings) });
+    emit('reload-settings');
+    emit('reload-initial');
+    emit('update-clock');
+    emit('notify', 'Settings saved and applied immediately');
+  } catch (err) {
+    emit('notify', err.message || 'Failed to save settings', 'error');
+  } finally {
+    savingSettings.value = false;
+  }
 }
 
 async function createBackup() {
@@ -192,9 +203,21 @@ async function createAdmin() {
             <option value="false">No (Save in dashboard only)</option>
           </select>
         </div>
+        <div>
+          <label class="block text-xs font-semibold text-slate-700">After-Export / Overtime Issues (After 2:30 PM)</label>
+          <select v-model="settings.post_export_collection_mode" class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm">
+            <option value="today">Add to Today's Report (update today)</option>
+            <option value="tomorrow">Keep for Tomorrow's Report (next working day)</option>
+          </select>
+          <p class="mt-1 text-[11px] text-slate-400">Choose what happens when new Telegram issues arrive after today's export or cutoff time.</p>
+        </div>
       </div>
-      <button @click="saveSettings" class="rounded-lg bg-blue-700 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-800">
-        Save Settings
+      <button
+        @click="saveSettings"
+        :disabled="savingSettings"
+        class="rounded-lg bg-blue-700 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-800 disabled:opacity-50"
+      >
+        {{ savingSettings ? 'Saving...' : 'Save Settings' }}
       </button>
     </div>
 

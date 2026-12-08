@@ -40,6 +40,14 @@ watch(
   }
 );
 
+watch(
+  () => props.activeDayData?.issues,
+  (nextIssues) => {
+    const validIds = new Set((nextIssues || []).map((i) => i.id));
+    selectedIssueIds.value = selectedIssueIds.value.filter((id) => validIds.has(id));
+  }
+);
+
 const isReadOnlyDay = computed(() => {
   if (!props.activeDayData?.summary) return false;
   return !props.activeDayData.summary.isToday && !historicalEditUnlocked.value;
@@ -104,6 +112,21 @@ async function quickApprove(issueId) {
   });
   emit('notify', 'Issue approved & reacted ❤️');
   emit('refresh');
+}
+
+async function moveIssueDay(issue, target) {
+  try {
+    const res = await apiFetch(`/issues/${issue.id}/move-date`, {
+      method: 'POST',
+      body: JSON.stringify({ target }),
+    });
+    if (res.moved) {
+      emit('notify', `Moved issue to ${res.issue.reporting_date}`);
+      emit('refresh');
+    }
+  } catch (err) {
+    emit('notify', err.message || 'Failed to move issue', 'error');
+  }
 }
 
 async function approveIssuesBatch(issueIds = null) {
@@ -332,8 +355,12 @@ function statusBadgeClass(status) {
             </td>
             <td class="whitespace-nowrap px-4 py-3 text-slate-700">{{ issue.group_name }}</td>
             <td class="whitespace-nowrap px-4 py-3 text-slate-700">{{ issue.reported_by }}</td>
-            <td class="whitespace-nowrap px-4 py-3 text-xs text-slate-500">{{ issue.request_time }}</td>
-            <td class="whitespace-nowrap px-4 py-3 text-xs text-slate-600">{{ issue.fixed_time || '-' }}</td>
+            <td class="whitespace-nowrap px-4 py-3 text-xs text-slate-500">
+              {{ issue.request_date && issue.request_date !== activeDayData.summary.reportingDate ? `${issue.request_date} ${issue.request_time}` : issue.request_time }}
+            </td>
+            <td class="whitespace-nowrap px-4 py-3 text-xs text-slate-600">
+              {{ issue.fixed_time ? (issue.fixed_date && issue.fixed_date !== activeDayData.summary.reportingDate ? `${issue.fixed_date} ${issue.fixed_time}` : issue.fixed_time) : (issue.fixed_date || '-') }}
+            </td>
             <td class="whitespace-nowrap px-4 py-3">
               <span :class="statusBadgeClass(issue.status)" class="rounded-full px-2.5 py-0.5 text-xs font-medium">
                 {{ issue.status === 'Fixed' ? 'Fixed' : 'Not yet fix' }}
@@ -342,6 +369,14 @@ function statusBadgeClass(status) {
             <td class="whitespace-nowrap px-4 py-3 text-right space-x-2">
               <button v-if="issue.review_status === 'Pending Review' && !isReadOnlyDay" @click="quickApprove(issue.id)" class="rounded bg-emerald-50 px-2 py-1 text-xs font-medium text-emerald-700 hover:bg-emerald-100">
                 Approve
+              </button>
+              <button
+                v-if="!isReadOnlyDay"
+                @click="moveIssueDay(issue, activeDayData.summary.isToday ? 'tomorrow' : 'today')"
+                :title="activeDayData.summary.isToday ? 'Keep for Tomorrow\'s report' : 'Move to Today\'s report'"
+                class="rounded bg-indigo-50 px-2 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-100"
+              >
+                {{ activeDayData.summary.isToday ? '→ Tomorrow' : '→ Today' }}
               </button>
               <button @click="emit('view-issue', { id: issue.id, readOnly: isReadOnlyDay })" class="inline-flex items-center gap-1 rounded bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-200">
                 <Eye class="h-3.5 w-3.5" /> View
