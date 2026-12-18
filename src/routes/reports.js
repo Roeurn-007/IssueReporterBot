@@ -15,11 +15,7 @@ const { generateExcelReport } = require('../services/excelExporter');
 const { generatePdfReport } = require('../services/pdfExporter');
 const { sendDocumentToTelegramGroup, reactHeartToIssues } = require('../services/telegramBot');
 const { emitDashboardEvent } = require('../services/eventBus');
-const {
-  ensureLocalExportFile,
-  deleteFileFromStorage,
-  extractStorageKey,
-} = require('../services/storageService');
+const { ensureLocalExportFile } = require('../services/storageService');
 
 const router = express.Router();
 router.use(requireAuth);
@@ -70,16 +66,12 @@ router.delete('/exports/:exportId', async (req, res, next) => {
     if (!record) {
       return res.status(404).json({ error: 'Export record not found' });
     }
-    if (record.file_path && !record.file_path.startsWith('supabase://') && fs.existsSync(record.file_path)) {
+    if (record.file_path && fs.existsSync(record.file_path)) {
       try {
         fs.unlinkSync(record.file_path);
       } catch {
         // ignore
       }
-    }
-    const key = extractStorageKey(record.file_path, 'exports', record.filename);
-    if (key) {
-      await deleteFileFromStorage(key).catch(() => {});
     }
     await db.run('DELETE FROM export_history WHERE id = ?', exportId);
     res.json({ deleted: true });
@@ -458,30 +450,22 @@ router.delete('/:date', async (req, res, next) => {
     });
 
     for (const att of attachments) {
-      if (att.file_path && !att.file_path.startsWith('supabase://') && fs.existsSync(att.file_path)) {
+      if (att.file_path && fs.existsSync(att.file_path)) {
         try {
           fs.unlinkSync(att.file_path);
         } catch {
           // ignore cleanup error
         }
       }
-      const key = extractStorageKey(att.file_path, 'screenshots', att.file_name);
-      if (key) {
-        await deleteFileFromStorage(key).catch(() => {});
-      }
     }
 
     for (const exp of exportsList) {
-      if (exp.file_path && !exp.file_path.startsWith('supabase://') && fs.existsSync(exp.file_path)) {
+      if (exp.file_path && fs.existsSync(exp.file_path)) {
         try {
           fs.unlinkSync(exp.file_path);
         } catch {
           // ignore cleanup error
         }
-      }
-      const key = extractStorageKey(exp.file_path, 'exports', exp.filename);
-      if (key) {
-        await deleteFileFromStorage(key).catch(() => {});
       }
     }
 

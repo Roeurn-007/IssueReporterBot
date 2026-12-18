@@ -69,14 +69,17 @@ function createTelegrafBot(token) {
     telegram: { agent: ipv4Agent },
   });
 
-  bot.catch((err) => {
+  bot.catch((err, ctx) => {
     console.error('[TelegramBot] Unhandled middleware error:', err.message);
+    const updateType = Object.keys(ctx?.update || {}).find((key) => key !== 'update_id') || 'unknown';
+    const message = ctx?.editedMessage || ctx?.message || ctx?.channelPost || ctx?.editedChannelPost;
+    const updateSummary = `${updateType}${message?.message_id ? ` #${message.message_id}` : ''}`;
     recordBotEvent({
-      chatId: '-',
-      groupTitle: 'Telegram Bot',
-      senderName: 'System',
+      chatId: message?.chat?.id != null ? String(message.chat.id) : '-',
+      groupTitle: message?.chat?.title || updateSummary,
+      senderName: message?.from?.first_name || 'System',
       hasPhoto: false,
-      textPreview: err.message.slice(0, 80),
+      textPreview: `${updateSummary}: ${err.message}`.slice(0, 80),
       outcome: 'error',
       reason: err.message,
     });
@@ -99,7 +102,7 @@ function createTelegrafBot(token) {
 
       const res = await ingestTelegramMessage(normalized, {
         skipAuthGroupCheck: isPrivateForward,
-        deferNetwork: getBotState().mode === 'webhook',
+        deferNetwork: true,
       });
 
       if (isPrivateForward && !res.ignored && !res.duplicate) {
@@ -117,7 +120,7 @@ function createTelegrafBot(token) {
       resetPollingRetryCount();
       const normalized = normalizeTelegrafMessage(ctx, ctx.channelPost);
       if (!normalized) return;
-      await ingestTelegramMessage(normalized, { deferNetwork: getBotState().mode === 'webhook' });
+      await ingestTelegramMessage(normalized, { deferNetwork: true });
     } catch (err) {
       console.error('[TelegramBot] Error handling channel_post:', err.message);
     }
@@ -149,7 +152,7 @@ function createTelegrafBot(token) {
       if (ctx.chat?.type === 'private') return;
       const normalized = normalizeTelegrafMessage(ctx, ctx.editedMessage);
       if (!normalized) return;
-      await handleEditedTelegramMessage(normalized, { deferNetwork: getBotState().mode === 'webhook' });
+      await handleEditedTelegramMessage(normalized, { deferNetwork: true });
     } catch (err) {
       console.error('[TelegramBot] Error handling edited_message:', err.message);
     }
@@ -159,7 +162,7 @@ function createTelegrafBot(token) {
     try {
       const normalized = normalizeTelegrafMessage(ctx, ctx.editedChannelPost);
       if (!normalized) return;
-      await handleEditedTelegramMessage(normalized, { deferNetwork: getBotState().mode === 'webhook' });
+      await handleEditedTelegramMessage(normalized, { deferNetwork: true });
     } catch (err) {
       console.error('[TelegramBot] Error handling edited_channel_post:', err.message);
     }
@@ -169,7 +172,7 @@ function createTelegrafBot(token) {
 }
 
 /**
- * Start or reload the Telegraf bot. Uses Webhook mode on Render/HTTPS or Polling with 409/network auto-retry.
+ * Start or reload the Telegraf bot. Uses webhooks when configured, otherwise polling with 409/network auto-retry.
  */
 async function startTelegramBot(overrideToken = null) {
   if (botStartPromise && overrideToken === null) {
@@ -186,7 +189,7 @@ async function startTelegramBotInternal(overrideToken = null) {
   manualStopRequested = false;
   clearPollingRetry();
 
-  if (overrideToken !== null) {
+  if (overrideToken !== null && typeof overrideToken === 'string') {
     await setSetting('telegram_bot_token', overrideToken.trim());
   }
 

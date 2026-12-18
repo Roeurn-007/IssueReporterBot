@@ -8,7 +8,6 @@ const { recordBotEvent } = require('./telegramState');
 const { downloadAttachment } = require('./telegramApi');
 const { insertMessageAttachments } = require('./telegramNormalizer');
 const { ingestTelegramMessage, enqueueByChat } = require('./telegramIngestor');
-const { deleteFileFromStorage, extractStorageKey } = require('./storageService');
 
 /**
  * Handle edited Telegram messages/captions/photos so edits like "Not yet fix" -> "Fixed 2:10 PM"
@@ -98,8 +97,8 @@ async function handleEditedTelegramMessageInternal(msg, options = {}) {
              reason = ?,
              status = ?,
              fix_description = ?,
-             fixed_date = CASE WHEN ? = 'Fixed' OR ? IS NOT NULL THEN (CASE WHEN ? = 1 THEN ? ELSE COALESCE(fixed_date, ?) END) ELSE NULL END,
-             fixed_time = CASE WHEN ? = 'Fixed' OR ? IS NOT NULL THEN COALESCE(?, fixed_time) ELSE NULL END,
+             fixed_date = CASE WHEN ? = 'Fixed' OR CAST(? AS TEXT) IS NOT NULL THEN (CASE WHEN ? = 1 THEN ? ELSE COALESCE(fixed_date, ?) END) ELSE NULL END,
+             fixed_time = CASE WHEN ? = 'Fixed' OR CAST(? AS TEXT) IS NOT NULL THEN COALESCE(?, fixed_time) ELSE NULL END,
              original_message = ?,
              so_reference = COALESCE(?, so_reference),
              updated_at = datetime('now')
@@ -195,18 +194,26 @@ async function handleEditedTelegramMessageInternal(msg, options = {}) {
     );
   });
 
-  for (const oldAtt of oldAttachmentsToCleanup) {
-    if (oldAtt.file_path && !oldAtt.file_path.startsWith('supabase://') && fs.existsSync(oldAtt.file_path)) {
-      try {
-        fs.unlinkSync(oldAtt.file_path);
-      } catch {
-        // ignore cleanup errors
+  const cleanupOldAttachments = async () => {
+    for (const oldAtt of oldAttachmentsToCleanup) {
+      if (oldAtt.file_path && fs.existsSync(oldAtt.file_path)) {
+        try {
+          fs.unlinkSync(oldAtt.file_path);
+        } catch {
+          // ignore local cleanup errors
+        }
       }
     }
-    const key = extractStorageKey(oldAtt.file_path, 'screenshots', oldAtt.file_name);
-    if (key) {
-      await deleteFileFromStorage(key).catch(() => {});
-    }
+  };
+
+  if (deferNetwork) {
+    setImmediate(() => {
+      cleanupOldAttachments().catch((err) => {
+        console.error('[TelegramEdit] Attachment cleanup failed:', err.message);
+      });
+    });
+  } else {
+    await cleanupOldAttachments();
   }
 
   if (!skipDownload && attachmentIdsToDownload.length > 0) {

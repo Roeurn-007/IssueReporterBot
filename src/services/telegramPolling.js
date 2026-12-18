@@ -42,7 +42,10 @@ function schedulePollingRetry({ isManualStopped, reconnectFn }) {
 }
 
 function attachPollingErrorRecovery(bot, { isCurrentBot, isManualStopped, reconnectFn }) {
-  bot.launch({ dropPendingUpdates: false }).catch((err) => {
+  bot.launch({
+    dropPendingUpdates: false,
+    allowedUpdates: ['message', 'edited_message', 'channel_post', 'edited_channel_post'],
+  }).catch((err) => {
     if (isManualStopped() || !isCurrentBot()) return;
     const st = getBotState();
     st.status = 'error';

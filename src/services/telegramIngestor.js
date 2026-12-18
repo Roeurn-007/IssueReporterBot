@@ -66,7 +66,7 @@ function enqueueByChat(chatId, taskFn) {
   const key = String(chatId || 'default');
   const prev = chatIngestionQueues.get(key) || Promise.resolve();
   const next = prev.catch(() => {}).then(taskFn);
-  const tracked = next.finally(() => {
+  const tracked = next.catch(() => {}).finally(() => {
     if (chatIngestionQueues.get(key) === tracked) {
       chatIngestionQueues.delete(key);
     }

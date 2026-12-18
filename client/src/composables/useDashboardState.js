@@ -18,6 +18,7 @@ export function useDashboardState() {
   const currentClock = ref('');
   const lastLiveEvent = ref(null);
   const wakingServer = ref(false);
+  const serverConnectionError = ref('');
   const realtimeConnected = ref(false);
 
   const confirmState = ref({
@@ -330,26 +331,20 @@ export function useDashboardState() {
   async function checkAuth() {
     if (!getToken()) return;
     wakingServer.value = true;
+    serverConnectionError.value = '';
     try {
-      let res = null;
-      for (let attempt = 0; attempt < 5; attempt += 1) {
-        try {
-          res = await apiFetch('/auth/me');
-          break;
-        } catch (err) {
-          if (!getToken()) return;
-          if (attempt < 4) {
-            await new Promise((r) => setTimeout(r, 5000));
-          } else {
-            throw err;
-          }
-        }
-      }
+      const res = await apiFetch('/auth/me', { maxRetries: 0 });
       user.value = res.user;
-      await loadInitialData();
       connectSSE();
-    } catch {
+      wakingServer.value = false;
+      loadInitialData().catch((err) => {
+        notify(`Could not load dashboard data: ${err.message}`, 'error');
+      });
+    } catch (err) {
       user.value = null;
+      if (getToken()) {
+        serverConnectionError.value = `Could not connect to the local issue server. ${err.message}`;
+      }
     } finally {
       wakingServer.value = false;
     }
@@ -405,7 +400,7 @@ export function useDashboardState() {
     user, activeTab, selectedDate, activeDayData, reportsList,
     botStatus, botStatusLabel, botStatusBadgeClass, groups, settings,
     backups, admins, toasts, pendingDeletes, currentClock, confirmState, lastLiveEvent,
-    wakingServer, realtimeConnected,
+    wakingServer, serverConnectionError, realtimeConnected,
     notify, askConfirm, handleConfirmOk, updateClock,
     loadInitialData, loadDay, loadTelegramData, loadSettingsData,
     refreshCurrentView, switchTab, checkAuth, onAuthenticated,

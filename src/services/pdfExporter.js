@@ -6,7 +6,6 @@ const { withTransaction } = require('../db/database');
 const { formatReportingDate, toZonedParts } = require('../utils/timezone');
 const { getSetting, getTimezone } = require('./dailyReportService');
 const { getIssuesForExport, getNextExportVersion } = require('./reportQueryService');
-const { uploadFileToStorage } = require('./storageService');
 
 const PDF_COLUMNS = [
   { key: 'row_no', label: 'No', width: 28 },
@@ -203,10 +202,6 @@ async function generatePdfReport(reportingDate, options = {}) {
     doc.end();
     stream.on('finish', resolve);
     stream.on('error', reject);
-  });
-
-  await uploadFileToStorage(`exports/${filename}`, fs.readFileSync(filePath), 'application/pdf').catch((err) => {
-    console.warn('[PdfExporter] Supabase upload skipped/failed:', err.message);
   });
 
   const generatedZoned = toZonedParts(new Date(), tz);

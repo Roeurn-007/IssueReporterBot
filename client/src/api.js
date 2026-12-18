@@ -17,23 +17,26 @@ function sleep(ms) {
 }
 
 export async function apiFetch(path, options = {}) {
+  const { maxRetries: retryOverride, ...requestOptions } = options;
   const token = getToken();
-  const headers = { ...(options.headers || {}) };
+  const headers = { ...(requestOptions.headers || {}) };
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
-  if (!(options.body instanceof FormData) && !headers['Content-Type']) {
+  if (!(requestOptions.body instanceof FormData) && !headers['Content-Type']) {
     headers['Content-Type'] = 'application/json';
   }
 
-  const method = String(options.method || 'GET').toUpperCase();
-  const maxRetries = method === 'GET' ? 2 : 0;
+  const method = String(requestOptions.method || 'GET').toUpperCase();
+  const maxRetries = Number.isInteger(retryOverride)
+    ? Math.max(0, retryOverride)
+    : method === 'GET' ? 2 : 0;
   let lastError = null;
 
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
     try {
       const res = await fetch(`${API_BASE}${path}`, {
-        ...options,
+        ...requestOptions,
         headers,
       });
 

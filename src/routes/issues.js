@@ -12,7 +12,6 @@ const {
 const { reactHeartToIssues } = require('../services/telegramBot');
 const { emitDashboardEvent } = require('../services/eventBus');
 const { upload, issueAttachmentsRoutes } = require('./issueAttachments');
-const { uploadFileToStorage, deleteFileFromStorage, extractStorageKey } = require('../services/storageService');
 const { generateIssueCode } = require('../services/telegramNormalizer');
 
 const router = express.Router();
@@ -130,16 +129,6 @@ router.post('/', upload.array('screenshots', 10), async (req, res) => {
       return res.status(400).json({ error: 'Issue title is required' });
     }
 
-    const uploadedRemotePaths = new Map();
-    if (Array.isArray(req.files)) {
-      for (const f of req.files) {
-        const remote = await uploadFileToStorage(`screenshots/${f.filename}`, fs.readFileSync(f.path), f.mimetype).catch(
-          () => null
-        );
-        if (remote) uploadedRemotePaths.set(f.filename, remote);
-      }
-    }
-
     const autoApproveDefault = (await getSetting('auto_approve_collected', 'false')) === 'true';
 
     const created = await withTransaction(async (tx) => {
@@ -177,14 +166,13 @@ router.post('/', upload.array('screenshots', 10), async (req, res) => {
 
       if (Array.isArray(req.files)) {
         for (const f of req.files) {
-          const storedPath = uploadedRemotePaths.get(f.filename) || f.path;
           await tx.run(
             `INSERT INTO issue_attachments (
               issue_id, file_name, file_path, mime_type, file_size, download_status
             ) VALUES (?, ?, ?, ?, ?, 'downloaded')`,
             issueId,
             f.filename,
-            storedPath,
+            f.path,
             f.mimetype,
             f.size
           );
@@ -436,16 +424,12 @@ router.delete('/:id', async (req, res, next) => {
     });
 
     for (const att of attachments) {
-      if (att.file_path && !att.file_path.startsWith('supabase://') && fs.existsSync(att.file_path)) {
+      if (att.file_path && fs.existsSync(att.file_path)) {
         try {
           fs.unlinkSync(att.file_path);
         } catch {
           // ignore file cleanup error
         }
-      }
-      const key = extractStorageKey(att.file_path, 'screenshots', att.file_name);
-      if (key) {
-        await deleteFileFromStorage(key).catch(() => {});
       }
     }
 

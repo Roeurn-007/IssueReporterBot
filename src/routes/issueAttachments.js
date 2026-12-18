@@ -8,12 +8,7 @@ const { getDb, withTransaction } = require('../db/database');
 const { safeResolveWithin } = require('../utils/security');
 const { downloadAttachment } = require('../services/telegramBot');
 const { emitDashboardEvent } = require('../services/eventBus');
-const {
-  uploadFileToStorage,
-  deleteFileFromStorage,
-  extractStorageKey,
-  ensureLocalAttachmentFile,
-} = require('../services/storageService');
+const { ensureLocalAttachmentFile } = require('../services/storageService');
 
 const upload = multer({
   storage: multer.diskStorage({
@@ -84,14 +79,6 @@ router.post('/:id/attachments', attachmentUpload, async (req, res, next) => {
       return res.status(400).json({ error: 'At least one image file is required' });
     }
 
-    const remotePaths = new Map();
-    for (const f of files) {
-      const remote = await uploadFileToStorage(`screenshots/${f.filename}`, fs.readFileSync(f.path), f.mimetype).catch(
-        () => null
-      );
-      if (remote) remotePaths.set(f.filename, remote);
-    }
-
     const replaceAttachmentId = req.body?.replaceAttachmentId ? Number(req.body.replaceAttachmentId) : null;
     let oldAttToCleanup = null;
     const adminName = req.admin.display_name || req.admin.username;
@@ -105,7 +92,7 @@ router.post('/:id/attachments', attachmentUpload, async (req, res, next) => {
         if (oldAtt) {
           const replacement = files[0];
           oldAttToCleanup = oldAtt;
-          const storedPath = remotePaths.get(replacement.filename) || replacement.path;
+          const storedPath = replacement.path;
           await tx.run(
             `UPDATE issue_attachments
              SET file_name = ?,
@@ -139,7 +126,7 @@ router.post('/:id/attachments', attachmentUpload, async (req, res, next) => {
 
       const extraFiles = files.slice(startIndex);
       for (const file of extraFiles) {
-        const storedPath = remotePaths.get(file.filename) || file.path;
+        const storedPath = file.path;
         const ins = await tx.run(
           `INSERT INTO issue_attachments (
             issue_id, file_name, file_path, mime_type, file_size, download_status
@@ -169,7 +156,6 @@ router.post('/:id/attachments', attachmentUpload, async (req, res, next) => {
     if (oldAttToCleanup) {
       if (
         oldAttToCleanup.file_path &&
-        !oldAttToCleanup.file_path.startsWith('supabase://') &&
         files[0] &&
         oldAttToCleanup.file_path !== files[0].path &&
         fs.existsSync(oldAttToCleanup.file_path)
@@ -179,10 +165,6 @@ router.post('/:id/attachments', attachmentUpload, async (req, res, next) => {
         } catch {
           // ignore cleanup error
         }
-      }
-      const oldKey = extractStorageKey(oldAttToCleanup.file_path, 'screenshots', oldAttToCleanup.file_name);
-      if (oldKey && files[0] && oldAttToCleanup.file_name !== files[0].filename) {
-        await deleteFileFromStorage(oldKey).catch(() => {});
       }
     }
 
@@ -213,18 +195,13 @@ router.delete('/:id/attachments/:attachmentId', async (req, res, next) => {
       );
     });
 
-    if (att.file_path && !att.file_path.startsWith('supabase://') && fs.existsSync(att.file_path)) {
+    if (att.file_path && fs.existsSync(att.file_path)) {
       try {
         fs.unlinkSync(att.file_path);
       } catch {
         // ignore cleanup error
       }
     }
-    const key = extractStorageKey(att.file_path, 'screenshots', att.file_name);
-    if (key) {
-      await deleteFileFromStorage(key).catch(() => {});
-    }
-
     emitDashboardEvent('issue_updated', { issueId: id });
     res.json({ deleted: true });
   } catch (err) {

@@ -1,10 +1,8 @@
-const fs = require('fs');
 const path = require('path');
 const ExcelJS = require('exceljs');
 const { config } = require('../config/env');
 const { withTransaction } = require('../db/database');
 const { getIssuesForExport, getNextExportVersion } = require('./reportQueryService');
-const { uploadFileToStorage } = require('./storageService');
 
 /**
  * Generate an Excel (.xlsx) report for a given reporting date.
@@ -66,13 +64,6 @@ async function generateExcelReport(reportingDate, options = {}) {
   }
 
   await workbook.xlsx.writeFile(filePath);
-  await uploadFileToStorage(
-    `exports/${filename}`,
-    fs.readFileSync(filePath),
-    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-  ).catch((err) => {
-    console.warn('[ExcelExporter] Supabase upload skipped/failed:', err.message);
-  });
 
   const issueIds = issues.map((i) => i.id);
   const exportRecord = await withTransaction(async (tx) => {

@@ -7,11 +7,7 @@ const { getDb } = require('../db/database');
 const { getSetting } = require('./dailyReportService');
 const { emitDashboardEvent } = require('./eventBus');
 const { getActiveBotToken } = require('./telegramState');
-const {
-  uploadFileToStorage,
-  ensureLocalAttachmentFile,
-  ensureLocalExportFile,
-} = require('./storageService');
+const { ensureLocalAttachmentFile, ensureLocalExportFile } = require('./storageService');
 
 const ipv4Agent = new https.Agent({ family: 4, keepAlive: true });
 
@@ -101,7 +97,7 @@ function callTelegramApiIPv4(method, { json = null, fields = null, file = null }
 }
 
 /**
- * Download a URL to a Buffer using Node's https with IPv4 preference (avoids Windows/Render IPv6 fetch failures).
+ * Download a URL to a Buffer using Node's https with IPv4 preference.
  */
 function downloadUrlToBuffer(url, redirectsLeft = 3) {
   return new Promise((resolve, reject) => {
@@ -175,11 +171,6 @@ async function downloadAttachment(attachmentId) {
     fs.writeFileSync(fullPath, buffer);
     const mimeType = ext === '.png' ? 'image/png' : 'image/jpeg';
 
-    const remotePath = await uploadFileToStorage(`screenshots/${fileName}`, buffer, mimeType).catch((err) => {
-      console.warn('[TelegramApi] Supabase screenshot upload skipped/failed:', err.message);
-      return null;
-    });
-
     await db.run(
       `UPDATE issue_attachments
        SET file_name = ?,
@@ -191,7 +182,7 @@ async function downloadAttachment(attachmentId) {
            updated_at = datetime('now')
        WHERE id = ?`,
       fileName,
-      remotePath || fullPath,
+      fullPath,
       buffer.length,
       mimeType,
       attachmentId

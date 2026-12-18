@@ -45,15 +45,20 @@ ADMIN_USERNAME=admin
 ADMIN_PASSWORD=xxx
 ADMIN_DISPLAY_NAME=xxx
 TELEGRAM_BOT_TOKEN=xxx
+TELEGRAM_USE_POLLING=true
 DEFAULT_TIMEZONE=Asia/Phnom_Penh
 DEFAULT_EXPORT_TIME=14:30
 ```
+
+For local operation, keep `TELEGRAM_USE_POLLING=true`, leave `TELEGRAM_WEBHOOK_URL` empty, and use the local SQLite database at `storage/database.sqlite`. The app stores issues, settings, attachments, and exports on this computer; settings are written to SQLite before the API confirms they were saved. Create database backups from **Settings & Backups**.
 
 ### 4. Run Locally
 ```powershell
 npm start
 ```
 Open `http://localhost:3000` in your browser.
+
+Keep the terminal and computer awake while collecting Telegram messages. Closing the terminal, shutting down the computer, or losing internet access stops collection.
 
 ### 5. Run Automated Tests
 ```powershell
@@ -68,24 +73,3 @@ npm test
 3. Add the bot to your Telegram support group as an admin.
 4. Enter your token in `.env` (`TELEGRAM_BOT_TOKEN=xxx`) or in **Telegram & Groups** in the dashboard.
 5. Add your group's Chat ID (e.g. `-100xxxxxxxxxx`) under **Authorized Telegram Groups**.
-
----
-
-## Deploy to Render
-
-This repository includes [render.yaml](render.yaml) for **Render** deployment.
-
-1. Push this repository to GitHub (make sure `.env` and `storage/` are **not** committed — `.gitignore` already excludes them).
-2. In Render, click **New + → Blueprint** (or **Web Service**) and connect your GitHub repo.
-3. Render automatically uses:
-   - **Build Command**: `npm install && npm --prefix client install --include=dev && npm run client:build`
-   - **Start Command**: `npm start`
-   - **Health Check Path**: `/api/health`
-4. Set these secret environment variables in the Render dashboard:
-   - `ADMIN_PASSWORD`: `xxx`
-   - `ADMIN_DISPLAY_NAME`: `xxx`
-   - `TELEGRAM_BOT_TOKEN`: `xxx`
-
-> **Important Note on Render Free Tier**:
-> - Render's free web service spins down after 15 minutes of inactivity and uses an **ephemeral filesystem** (SQLite data and screenshots reset on redeploy/restart).
-> - For 24/7 bot uptime and permanent SQLite/screenshot storage, upgrade to a Render Starter plan with a **Persistent Disk** mounted at `/opt/render/project/src/storage`, or self-host on a Windows/Linux PC.

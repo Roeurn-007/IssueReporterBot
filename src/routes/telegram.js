@@ -14,7 +14,6 @@ const {
   ingestTelegramMessage,
   sendToTelegramGroup,
 } = require('../services/telegramBot');
-const { uploadFileToStorage } = require('../services/storageService');
 
 const upload = multer({
   storage: multer.diskStorage({
@@ -218,13 +217,8 @@ router.post('/ingest-manual', manualUpload, async (req, res) => {
     const photos = [];
     if (files.length > 0) {
       for (const f of files) {
-        const remotePath = await uploadFileToStorage(
-          `screenshots/${f.filename}`,
-          fs.readFileSync(f.path),
-          f.mimetype
-        ).catch(() => null);
         photos.push({
-          localPath: remotePath || f.path,
+          localPath: f.path,
           fileName: f.filename,
           mimeType: f.mimetype,
           fileSize: f.size,

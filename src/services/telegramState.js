@@ -30,11 +30,6 @@ function getWebhookBaseUrl() {
   if (/^https:\/\//i.test(explicit)) {
     return explicit;
   }
-  const isProd = (process.env.NODE_ENV || config.nodeEnv) === 'production';
-  const renderUrl = (process.env.RENDER_EXTERNAL_URL || '').trim().replace(/\/+$/, '');
-  if (isProd && /^https:\/\//i.test(renderUrl)) {
-    return renderUrl;
-  }
   return '';
 }
 

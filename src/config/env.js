@@ -20,10 +20,6 @@ function resolveWebhookUrl() {
   }
   const explicit = cleanEnv(process.env.TELEGRAM_WEBHOOK_URL);
   if (explicit) return explicit.replace(/\/+$/, '');
-  const renderUrl = cleanEnv(process.env.RENDER_EXTERNAL_URL);
-  if ((process.env.NODE_ENV || 'development') === 'production' && /^https:\/\//i.test(renderUrl)) {
-    return renderUrl.replace(/\/+$/, '');
-  }
   return '';
 }
 
@@ -41,10 +37,6 @@ const config = {
   telegramUsePolling: cleanEnv(process.env.TELEGRAM_USE_POLLING) === 'true',
   telegramAuthorizedGroupId: cleanEnv(process.env.TELEGRAM_AUTHORIZED_GROUP_ID),
   telegramAuthorizedGroupName: cleanEnv(process.env.TELEGRAM_AUTHORIZED_GROUP_NAME) || 'ERP Support',
-  databaseUrl: cleanEnv(process.env.DATABASE_URL),
-  supabaseUrl: cleanEnv(process.env.SUPABASE_URL).replace(/\/+$/, ''),
-  supabaseSecretKey: cleanEnv(process.env.SUPABASE_SECRET_KEY) || cleanEnv(process.env.SUPABASE_SERVICE_ROLE_KEY),
-  supabaseStorageBucket: cleanEnv(process.env.SUPABASE_STORAGE_BUCKET) || 'issue-attachments',
   defaultTimezone: cleanEnv(process.env.DEFAULT_TIMEZONE) || 'Asia/Phnom_Penh',
   defaultExportTime: cleanEnv(process.env.DEFAULT_EXPORT_TIME) || '14:30',
   paths: {

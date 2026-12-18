@@ -6,7 +6,6 @@ const { withTransaction } = require('../db/database');
 const { formatReportingDate, toZonedParts } = require('../utils/timezone');
 const { getSetting, getTimezone } = require('./dailyReportService');
 const { COLUMNS, getIssuesForExport, getNextExportVersion } = require('./reportQueryService');
-const { uploadFileToStorage } = require('./storageService');
 const {
   buildTableHeaderRow,
   buildIssueDataRows,
@@ -63,13 +62,6 @@ async function generateWordReport(reportingDate, options = {}) {
 
   const buffer = await Packer.toBuffer(doc);
   fs.writeFileSync(filePath, buffer);
-  await uploadFileToStorage(
-    `exports/${filename}`,
-    buffer,
-    'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
-  ).catch((err) => {
-    console.warn('[DocxExporter] Supabase upload skipped/failed:', err.message);
-  });
 
   const issueIds = issues.map((i) => i.id);
   const exportRecord = await withTransaction(async (tx) => {

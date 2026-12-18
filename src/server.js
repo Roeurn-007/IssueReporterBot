@@ -9,7 +9,6 @@ const { initDatabase, closeDb } = require('./db/database');
 const { requireAuth } = require('./middleware/auth');
 const { eventBus } = require('./services/eventBus');
 const { loadSettingsCache } = require('./services/dailyReportService');
-const { ensureStorageBucket } = require('./services/storageService');
 const { attachWebSocketServer } = require('./services/realtimeServer');
 const { startTelegramBot, stopTelegramBot, getBotStatus, retryPendingAttachments } = require('./services/telegramBot');
 const { startAutoExportScheduler, stopAutoExportScheduler, checkAndRunAutoExport } = require('./services/autoExportScheduler');
@@ -28,9 +27,6 @@ async function ensureAppInitialized() {
       ensureStorageDirs();
       await initDatabase();
       await loadSettingsCache();
-      await ensureStorageBucket().catch((err) => {
-        console.warn('[Startup] Supabase Storage bucket check skipped/failed:', err.message);
-      });
     })().catch((err) => {
       initPromise = null;
       throw err;

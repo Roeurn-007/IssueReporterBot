@@ -2,9 +2,9 @@ const express = require('express');
 const fs = require('fs');
 const path = require('path');
 const { config } = require('../config/env');
-const { getDb, closeDb, initDatabase, isPostgres } = require('../db/database');
+const { getDb, closeDb, initDatabase } = require('../db/database');
 const { requireAuth } = require('../middleware/auth');
-const { getSetting, setSetting, getTimezone, loadSettingsCache, ensureDailyReport } = require('../services/dailyReportService');
+const { getSetting, setSetting, getTimezone, loadSettingsCache, ensureDailyReport, getSettingSync } = require('../services/dailyReportService');
 const { checkAndRunAutoExport } = require('../services/autoExportScheduler');
 const { getTodayReportingDate } = require('../utils/timezone');
 const { emitDashboardEvent } = require('../services/eventBus');
@@ -113,6 +113,10 @@ router.put('/', async (req, res, next) => {
     }
 
     emitDashboardEvent('settings_updated', { scheduleChanged, settings: updatedMap });
+
+    // Reload in-memory cache so getSettingSync (used by bot token, etc.) is immediately current
+    await loadSettingsCache();
+
     res.json({ saved: true, settings: updatedMap });
   } catch (err) {
     next(err);
@@ -120,9 +124,6 @@ router.put('/', async (req, res, next) => {
 });
 
 router.get('/backups', (req, res) => {
-  if (isPostgres()) {
-    return res.json({ backups: [], managedBySupabase: true });
-  }
   const files = fs.existsSync(config.paths.backups)
     ? fs
         .readdirSync(config.paths.backups)
@@ -142,11 +143,6 @@ router.get('/backups', (req, res) => {
 
 router.post('/backups', async (req, res, next) => {
   try {
-    if (isPostgres()) {
-      return res.status(400).json({
-        error: 'Database backups are managed by Supabase Postgres while DATABASE_URL is configured.',
-      });
-    }
     const db = getDb();
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     const filename = `backup_${stamp}.sqlite`;
@@ -178,11 +174,6 @@ router.get('/backups/:filename/download', (req, res) => {
 });
 
 router.post('/backups/:filename/restore', async (req, res) => {
-  if (isPostgres()) {
-    return res.status(400).json({
-      error: 'SQLite file restore is disabled while connected to Supabase Postgres.',
-    });
-  }
   try {
     const resolved = safeResolveWithin(config.paths.backups, req.params.filename);
     if (!fs.existsSync(resolved)) {

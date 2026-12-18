@@ -1,9 +1,6 @@
 const path = require('path');
 
 async function generateIssueCode(db, reportingDate) {
-  if (db.dialect === 'postgres') {
-    await db.get('SELECT pg_advisory_xact_lock(hashtext(?))', `issue_code:${reportingDate}`);
-  }
   const compactDate = reportingDate.replace(/-/g, '');
   const prefix = `ISS-${compactDate}-`;
   const rows = await db.all(

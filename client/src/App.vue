@@ -18,7 +18,7 @@ const {
   user, activeTab, selectedDate, activeDayData, reportsList,
   botStatus, botStatusLabel, botStatusBadgeClass, groups, settings,
   backups, admins, toasts, pendingDeletes, currentClock, confirmState, lastLiveEvent,
-  wakingServer,
+  wakingServer, serverConnectionError,
   notify, askConfirm, handleConfirmOk, updateClock,
   loadInitialData, loadDay, loadTelegramData, loadSettingsData,
   refreshCurrentView, switchTab, checkAuth, onAuthenticated,
@@ -70,8 +70,18 @@ onUnmounted(() => {
 <template>
   <div v-if="wakingServer" class="flex min-h-screen flex-col items-center justify-center bg-slate-50 px-4 text-center">
     <div class="h-10 w-10 animate-spin rounded-full border-4 border-blue-200 border-t-blue-700"></div>
-    <h2 class="mt-4 text-base font-semibold text-slate-800">Connecting to Issue Reporter Server...</h2>
-    <p class="mt-1 max-w-sm text-xs text-slate-500">If the free server was asleep, it may take up to 50 seconds to wake up and load your Supabase data.</p>
+    <h2 class="mt-4 text-base font-semibold text-slate-800">Loading dashboard...</h2>
+  </div>
+
+  <div v-else-if="serverConnectionError" class="flex min-h-screen flex-col items-center justify-center bg-slate-50 px-4 text-center">
+    <h2 class="text-lg font-semibold text-slate-800">Local server unavailable</h2>
+    <p class="mt-2 max-w-md text-sm text-slate-600">{{ serverConnectionError }}</p>
+    <button
+      class="mt-5 rounded-lg bg-blue-700 px-4 py-2 text-sm font-medium text-white hover:bg-blue-800"
+      @click="checkAuth"
+    >
+      Retry connection
+    </button>
   </div>
 
   <LoginView v-else-if="!user" @authenticated="onAuthenticated" />
@@ -91,6 +101,9 @@ onUnmounted(() => {
     />
 
     <main class="flex-1 overflow-y-auto p-6 lg:p-8">
+      <div v-if="activeTab === 'today' && !activeDayData" class="py-12 text-center text-sm text-slate-500">
+        Loading today's report...
+      </div>
       <TodayReportTab
         v-if="activeTab === 'today' && activeDayData"
         :active-day-data="activeDayData"
@@ -145,6 +158,7 @@ onUnmounted(() => {
         @reload-settings="loadSettingsData"
         @reload-initial="loadInitialData"
         @update-clock="updateClock"
+        @settings-saved="settings = $event"
         @notify="notify"
         @ask-confirm="askConfirm"
         @schedule-delete="scheduleUndoableDelete"

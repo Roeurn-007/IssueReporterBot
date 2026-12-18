@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
+const https = require('node:https');
 const { WebSocket } = require('ws');
 
 // Isolate storage into a temporary test directory before loading app modules
@@ -15,9 +16,6 @@ process.env.ADMIN_USERNAME = 'admin';
 process.env.ADMIN_PASSWORD = 'TestPassword123!';
 process.env.APP_SECRET = 'test-secret-key';
 process.env.TELEGRAM_BOT_TOKEN = '';
-process.env.DATABASE_URL = '';
-process.env.SUPABASE_URL = '';
-process.env.SUPABASE_SECRET_KEY = '';
 
 const { createApp } = require('../src/server');
 const { closeDb, getDb } = require('../src/db/database');
@@ -34,6 +32,9 @@ const {
 const { getIssuesForExport } = require('../src/services/docxExporter');
 const { checkAndRunAutoExport } = require('../src/services/autoExportScheduler');
 const { setSetting } = require('../src/services/dailyReportService');
+const { parseStructuredGroupCaption } = require('../src/services/issueExtractor');
+const { attachPollingErrorRecovery } = require('../src/services/telegramPolling');
+const { enqueueByChat } = require('../src/services/telegramIngestor');
 const { toZonedParts } = require('../src/utils/timezone');
 
 let server;
@@ -92,6 +93,53 @@ async function api(urlPath, options = {}) {
   const data = await res.json();
   return { status: res.status, data };
 }
+
+test('Structured captions parse a standalone weekday-and-time line', () => {
+  assert.deepEqual(
+    parseStructuredGroupCaption(
+      'Ford After Sale, Chhenglang Chab\nMonday 08:05 AM\nCannot print invoice\nNot yet fix'
+    ),
+    {
+      groupName: 'Ford After Sale',
+      reportedBy: 'Chhenglang Chab',
+      requestTime: 'Monday 08:05 AM',
+      reason: 'Cannot print invoice',
+      status: 'Pending',
+      fixedTime: null,
+      fixedTimeRaw: null,
+      fixDescription: 'Not yet fix',
+    }
+  );
+});
+
+test('Telegram polling subscribes to edited message updates', () => {
+  let launchOptions;
+  attachPollingErrorRecovery(
+    {
+      launch(options) {
+        launchOptions = options;
+        return Promise.resolve();
+      },
+    },
+    {
+      isCurrentBot: () => true,
+      isManualStopped: () => false,
+      reconnectFn: () => {},
+    }
+  );
+  assert.ok(launchOptions.allowedUpdates.includes('edited_message'));
+  assert.ok(launchOptions.allowedUpdates.includes('edited_channel_post'));
+});
+
+test('Telegram per-chat queue continues after a failed handler', async () => {
+  await assert.rejects(
+    enqueueByChat('queue-error-test', async () => {
+      throw new Error('expected handler failure');
+    }),
+    /expected handler failure/
+  );
+  assert.equal(await enqueueByChat('queue-error-test', async () => 'continued'), 'continued');
+});
 
 test('Phase 13 Complete Daily Workflow (Tests 1-8)', async (t) => {
   // Authorize two Telegram groups
@@ -658,6 +706,19 @@ test('Phase 13 Complete Daily Workflow (Tests 1-8)', async (t) => {
     assert.equal(spacedIssue.data.issue.request_date, '2026-12-07');
     assert.equal(spacedIssue.data.issue.request_time, '9:35AM');
 
+    await handleEditedTelegramMessage(
+      {
+        chatId: '-100111',
+        messageId: 1702,
+        senderName: 'Staff',
+        text: 'Ford After Sale, Staff A, 9:35AM,\n\nCheck delivery order (edited).\n\nNot yet fix',
+        date: mondayEpoch + 180,
+      },
+      { skipDownload: true }
+    );
+    const editedPendingIssue = await api(`/api/issues/${spacedRes.issueId}`);
+    assert.equal(editedPendingIssue.data.issue.reason, 'Check delivery order (edited).');
+
     // 3. Edit Telegram message #1701 with BOTH new image and new text ("Fixed 4:00PM")
     const editRes = await handleEditedTelegramMessage(
       {
@@ -668,7 +729,7 @@ test('Phase 13 Complete Daily Workflow (Tests 1-8)', async (t) => {
         date: mondayEpoch + 300,
         photos: [{ localPath: img2Path, fileUniqueId: 'uniq_1_edited', fileName: 'mon_img2.png', mimeType: 'image/png', fileSize: SAMPLE_PNG.length }],
       },
-      { skipDownload: true }
+      { skipDownload: true, deferNetwork: true }
     );
     assert.equal(editRes.action, 'edited');
     const afterTgEdit = await api(`/api/issues/${satBackRes.issueId}`);
@@ -816,20 +877,60 @@ test('Phase 13 Complete Daily Workflow (Tests 1-8)', async (t) => {
     const webhookJson = await goodWebhook.json();
     assert.equal(webhookJson.ok, true);
 
+    const editedWebhook = await fetch(`${baseUrl}/api/telegram/webhook`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-telegram-bot-api-secret-token': secret,
+      },
+      body: JSON.stringify({
+        update_id: 777002,
+        edited_message: {
+          message_id: 1805,
+          date: mondayEpoch + 30,
+          edit_date: mondayEpoch + 60,
+          chat: { id: -100111, type: 'supergroup', title: 'ERP Sales Support' },
+          from: { id: 99, first_name: 'Vanna', username: 'vanna_erp' },
+          text: 'Webhook test issue edited live',
+        },
+      }),
+    });
+    assert.equal(editedWebhook.status, 200);
+    const editedDay = await api('/api/reports/2026-12-07');
+    assert.ok(editedDay.data.issues.some((issue) => issue.original_message === 'Webhook test issue edited live'));
+
     const statusRes = await api('/api/telegram/status');
     assert.equal(statusRes.status, 200);
     assert.ok(Array.isArray(statusRes.data.bot.recentEvents));
     assert.ok(statusRes.data.bot.recentEvents.some((e) => e.textPreview.includes('Webhook test issue')));
 
-    // Clean up fake test token so reconnect resets back to standby cleanly
-    await setSetting('telegram_bot_token', '');
+    // Disconnecting with an empty token must clear the saved token without contacting Telegram.
+    const originalHttpsRequest = https.request;
+    let telegramRequests = 0;
+    https.request = function () {
+      telegramRequests += 1;
+      throw new Error('Unexpected Telegram API request while clearing the token');
+    };
+    try {
+      const disconnectRes = await api('/api/telegram/token', {
+        method: 'POST',
+        body: JSON.stringify({ token: '' }),
+      });
+      assert.equal(disconnectRes.status, 200);
+      assert.equal(disconnectRes.data.bot.status, 'standby');
+      assert.equal((await getDb().get("SELECT value FROM settings WHERE key = 'telegram_bot_token'"))?.value, '');
+      assert.equal(telegramRequests, 0);
+    } finally {
+      https.request = originalHttpsRequest;
+    }
+
     stopTelegramBot();
     const recRes = await api('/api/telegram/reconnect', { method: 'POST' });
     assert.equal(recRes.status, 200);
     assert.equal(recRes.data.bot.status, 'standby');
   });
 
-  await t.test('Test 19: Render Cold-Start Resilience (/api/health, Duplicate Webhook Retry, Multi-Group Env Seeding)', async () => {
+  await t.test('Test 19: Local Health Resilience (/api/health, Duplicate Webhook Retry, Multi-Group Env Seeding)', async () => {
     // 1. Health endpoint returns ok, uptimeSeconds, and bot state
     const healthRes = await fetch(`${baseUrl}/api/health`);
     assert.equal(healthRes.status, 200);
@@ -969,6 +1070,27 @@ test('Phase 13 Complete Daily Workflow (Tests 1-8)', async (t) => {
       method: 'PUT',
       body: JSON.stringify({ auto_approve_collected: 'false' }),
     });
+  });
+
+  test('settings updates are committed to SQLite before the API responds', async () => {
+    const db = getDb();
+    const previous = await db.get("SELECT value FROM settings WHERE key = 'report_title'");
+    const updatedTitle = `SQLite saved ${Date.now()}`;
+    try {
+      const response = await api('/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ report_title: updatedTitle }),
+      });
+      assert.equal(response.status, 200);
+      assert.equal((await db.get("SELECT value FROM settings WHERE key = 'report_title'")).value, updatedTitle);
+    } finally {
+      if (previous) {
+        await api('/api/settings', {
+          method: 'PUT',
+          body: JSON.stringify({ report_title: previous.value }),
+        });
+      }
+    }
   });
 
   await t.test('Test 21: Web Multi-Image Upload on Issue Attachments & Manual Ingestion', async () => {
@@ -1126,6 +1248,8 @@ test('Phase 13 Complete Daily Workflow (Tests 1-8)', async (t) => {
     const imgPath2 = path.join(process.env.SCREENSHOTS_DIR, 'sep_2.png');
     fs.writeFileSync(imgPath1, SAMPLE_PNG);
     fs.writeFileSync(imgPath2, SAMPLE_PNG);
+    const reportBefore = await api('/api/reports/2026-12-10');
+    const issueCountBefore = reportBefore.data.issues.length;
 
     await api('/api/settings', {
       method: 'PUT',
@@ -1185,9 +1309,10 @@ test('Phase 13 Complete Daily Workflow (Tests 1-8)', async (t) => {
     assert.notEqual(issueC.issueId, issueB.issueId);
 
     const thuDay = await api('/api/reports/2026-12-10');
-    assert.equal(thuDay.data.issues.length, 3);
-    for (const iss of thuDay.data.issues) {
-      assert.equal(iss.attachments.length, 1);
+    assert.equal(thuDay.data.issues.length, issueCountBefore + 3);
+    for (const issueId of [issueA.issueId, issueB.issueId, issueC.issueId]) {
+      const issue = await api(`/api/issues/${issueId}`);
+      assert.equal(issue.data.issue.attachments.length, 1);
     }
   });
 
